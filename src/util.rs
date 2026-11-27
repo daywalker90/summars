@@ -10,10 +10,7 @@ use chrono::{Datelike, Local, Timelike};
 use cln_plugin::{Error, Plugin};
 use cln_rpc::{
     ClnRpc,
-    model::{
-        requests::{HelpRequest, ListnodesRequest},
-        responses::ListpeerchannelsChannels,
-    },
+    model::{requests::ListnodesRequest, responses::ListpeerchannelsChannels},
     primitives::{ChannelState, PublicKey, ShortChannelId},
 };
 use fixed_decimal::{FixedInteger, Sign, UnsignedDecimal};
