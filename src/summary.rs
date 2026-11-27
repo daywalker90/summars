@@ -543,7 +543,7 @@ fn chan_to_summary(
         htlcs: chan.htlcs.as_ref().map_or(0, Vec::len),
         state: statestr.to_string(),
         perc_us: perc_trunc_u64(to_us_msat, total_msat),
-        ping: 0,
+        ping: None,
     })
 }
 
@@ -557,7 +557,9 @@ async fn get_pings(
     if config.columns.contains(&SummaryColumns::PING) || config.sort_by == SummaryColumns::PING {
         let mut peer_table: HashMap<PublicKey, Vec<usize>> = HashMap::with_capacity(table.len());
         for (id, chan) in table.iter() {
-            peer_table.entry(chan.peer_id).or_default().push(*id);
+            if !chan.offline {
+                peer_table.entry(chan.peer_id).or_default().push(*id);
+            }
         }
         let concurrency_limit = std::cmp::max(peer_table.len() / 10, 5);
         let semaphore = Arc::new(Semaphore::new(concurrency_limit));
@@ -569,7 +571,7 @@ async fn get_pings(
                 let Ok(mut rpc) = ClnRpc::new(rpc_path_clone).await else {
                     log::warn!("Could not connect to CLN, skipping ping");
                     drop(permit);
-                    return (internal_ids, 0);
+                    return (internal_ids, None);
                 };
                 log::trace!(
                     "Pinging {}: {}",
@@ -594,14 +596,14 @@ async fn get_pings(
                     if let Ok(_p) = a_p {
                         let elap = u64::try_from(now.elapsed().as_millis()).unwrap();
                         log::trace!("Pinged {peer_id} in {elap}ms");
-                        elap
+                        Some(elap)
                     } else {
                         log::trace!("Pinging {peer_id} failed");
-                        PING_TIMEOUT_MS + 1
+                        None
                     }
                 } else {
                     log::trace!("Pinging {peer_id} timed out");
-                    PING_TIMEOUT_MS + 1
+                    None
                 };
 
                 drop(permit);
@@ -641,7 +643,7 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         SummaryColumns::PEER_ID => sort_by_key!(|x: &Summary| x.peer_id),
         SummaryColumns::HTLCS => sort_by_key!(|x: &Summary| x.htlcs),
         SummaryColumns::STATE => sort_by_key!(|x: &Summary| x.state.clone()),
-        SummaryColumns::PING => sort_by_key!(|x: &Summary| x.ping),
+        SummaryColumns::PING => sort_by_key!(|x: &Summary| x.ping.unwrap_or(u64::MAX)),
         SummaryColumns::SCID | SummaryColumns::GRAPH_SATS => sort_by_key!(|x: &Summary| x.scid_raw),
         SummaryColumns::IN_BASE => {
             sort_by_key!(|x: &Summary| x.in_base.parse().unwrap_or(u64::MAX));
@@ -755,9 +757,6 @@ fn format_summary(config: &Config, sumtable: &mut Table) -> Result<(), Error> {
     sumtable.with(
         Modify::new(ByColumnName::new(SummaryColumns::STATE.to_string())).with(Alignment::center()),
     );
-    sumtable.with(
-        Modify::new(ByColumnName::new(SummaryColumns::PING.to_string())).with(Alignment::right()),
-    );
 
     for percent_col in [SummaryColumns::UPTIME, SummaryColumns::PERC_US] {
         sumtable
@@ -777,19 +776,6 @@ fn format_summary(config: &Config, sumtable: &mut Table) -> Result<(), Error> {
             ),
         );
     }
-
-    sumtable.with(
-        Modify::new(ByColumnName::new(SummaryColumns::PING.to_string()).not(Rows::first())).with(
-            Format::content(|s| {
-                let ping = s.parse::<u64>().unwrap();
-                if ping > PING_TIMEOUT_MS || ping == 0 {
-                    MISSING_VALUE.to_owned()
-                } else {
-                    u64_to_sat_string(config, ping).unwrap()
-                }
-            }),
-        ),
-    );
 
     sumtable.with(Modify::new(Rows::first()).with(Alignment::center()));
     Ok(())
