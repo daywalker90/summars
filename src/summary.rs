@@ -656,24 +656,40 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         };
     }
 
+    macro_rules! sort_by_opt_key {
+        ($key:expr_2021) => {
+            table.sort_by(|a, b| match ($key(a), $key(b)) {
+                (Some(va), Some(vb)) => {
+                    let ord = va.cmp(&vb);
+                    if config.sort_reverse {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+        };
+    }
+
     match config.sort_by {
         SummaryColumns::OUT_SATS => sort_by_key!(|x: &Summary| x.out_sats),
         SummaryColumns::IN_SATS => sort_by_key!(|x: &Summary| x.in_sats),
         SummaryColumns::TOTAL_SATS => sort_by_key!(|x: &Summary| x.total_sats),
-        SummaryColumns::MIN_HTLC => sort_by_key!(|x: &Summary| x.min_htlc.unwrap_or(u64::MAX)),
-        SummaryColumns::MAX_HTLC => sort_by_key!(|x: &Summary| x.max_htlc.unwrap_or(u64::MAX)),
+        SummaryColumns::MIN_HTLC => sort_by_opt_key!(|x: &Summary| x.min_htlc),
+        SummaryColumns::MAX_HTLC => sort_by_opt_key!(|x: &Summary| x.max_htlc),
         SummaryColumns::FLAG => sort_by_key!(|x: &Summary| x.flag.clone()),
-        SummaryColumns::BASE => sort_by_key!(|x: &Summary| x.base.unwrap_or(u64::MAX)),
-        SummaryColumns::PPM => sort_by_key!(|x: &Summary| x.ppm.unwrap_or(u32::MAX)),
+        SummaryColumns::BASE => sort_by_opt_key!(|x: &Summary| x.base),
+        SummaryColumns::PPM => sort_by_opt_key!(|x: &Summary| x.ppm),
         SummaryColumns::PEER_ID => sort_by_key!(|x: &Summary| x.peer_id),
         SummaryColumns::HTLCS => sort_by_key!(|x: &Summary| x.htlcs),
         SummaryColumns::STATE => sort_by_key!(|x: &Summary| x.state.clone()),
-        SummaryColumns::PING => sort_by_key!(|x: &Summary| x.ping.unwrap_or(u64::MAX)),
+        SummaryColumns::PING => sort_by_opt_key!(|x: &Summary| x.ping),
         SummaryColumns::SCID | SummaryColumns::GRAPH_SATS => sort_by_key!(|x: &Summary| x.scid_raw),
-        SummaryColumns::IN_BASE => {
-            sort_by_key!(|x: &Summary| x.in_base.unwrap_or(u64::MAX));
-        }
-        SummaryColumns::IN_PPM => sort_by_key!(|x: &Summary| x.in_ppm.unwrap_or(u32::MAX)),
+        SummaryColumns::IN_BASE => sort_by_opt_key!(|x: &Summary| x.in_base),
+        SummaryColumns::IN_PPM => sort_by_opt_key!(|x: &Summary| x.in_ppm),
         SummaryColumns::ALIAS => sort_by_key!(|x: &Summary| {
             x.alias
                 .chars()
@@ -681,17 +697,18 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
                 .collect::<String>()
                 .to_ascii_lowercase()
         }),
-        SummaryColumns::UPTIME => table.sort_by(|a, b| {
-            let ord = a
-                .uptime
-                .unwrap_or(-100.0)
-                .partial_cmp(&b.uptime.unwrap_or(-100.0))
-                .unwrap_or(std::cmp::Ordering::Equal);
-            if config.sort_reverse {
-                ord.reverse()
-            } else {
-                ord
+        SummaryColumns::UPTIME => table.sort_by(|a, b| match (a.uptime, b.uptime) {
+            (Some(va), Some(vb)) => {
+                let ord = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+                if config.sort_reverse {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         }),
         SummaryColumns::PERC_US => table.sort_by(|a, b| {
             let ord = a
@@ -1063,4 +1080,80 @@ fn format_closed_channels(
     writeln!(result, "{closed_chans_table}")?;
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_summary(ping: Option<u64>, uptime: Option<f64>) -> Summary {
+        Summary {
+            graph_sats: String::new(),
+            out_sats: 0,
+            in_sats: 0,
+            total_sats: 0,
+            scid_raw: ShortChannelId::from_str("1x1x1").unwrap(),
+            scid: "1x1x1".to_owned(),
+            max_htlc: None,
+            min_htlc: None,
+            flag: "[___]".to_owned(),
+            private: false,
+            offline: false,
+            splicing: false,
+            base: None,
+            in_base: None,
+            ppm: None,
+            in_ppm: None,
+            alias: String::new(),
+            peer_id: PublicKey::from_str(
+                "020000000000000000000000000000000000000000000000000000000000000001",
+            )
+            .unwrap(),
+            uptime,
+            htlcs: 0,
+            state: "OK".to_owned(),
+            perc_us: 50.0,
+            ping,
+        }
+    }
+
+    #[test]
+    fn test_sort_summary_none_always_last() {
+        let mut config = Config::new();
+        let mut rows = vec![
+            dummy_summary(None, None),
+            dummy_summary(Some(50), Some(90.0)),
+            dummy_summary(Some(10), Some(100.0)),
+        ];
+
+        config.sort_by = SummaryColumns::PING;
+        config.sort_reverse = false;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.ping).collect::<Vec<_>>(),
+            vec![Some(10), Some(50), None]
+        );
+
+        config.sort_reverse = true;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.ping).collect::<Vec<_>>(),
+            vec![Some(50), Some(10), None]
+        );
+
+        config.sort_by = SummaryColumns::UPTIME;
+        config.sort_reverse = false;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.uptime).collect::<Vec<_>>(),
+            vec![Some(90.0), Some(100.0), None]
+        );
+
+        config.sort_reverse = true;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.uptime).collect::<Vec<_>>(),
+            vec![Some(100.0), Some(90.0), None]
+        );
+    }
 }
