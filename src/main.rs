@@ -65,12 +65,14 @@ pub mod hold {
 #[allow(clippy::cast_possible_wrap)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), anyhow::Error> {
-    unsafe {
-        std::env::set_var(
-            "CLN_PLUGIN_LOG",
-            "cln_plugin=info,cln_rpc=info,summars=trace,warn",
-        );
-    };
+    if std::env::var_os("CLN_PLUGIN_LOG").is_none() {
+        unsafe {
+            std::env::set_var(
+                "CLN_PLUGIN_LOG",
+                "cln_plugin=info,cln_rpc=info,summars=trace,warn",
+            );
+        }
+    }
     log_panics::init();
     let state = PluginState::new();
     let default_config = state.config.lock().clone();
