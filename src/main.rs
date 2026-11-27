@@ -195,7 +195,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_max_desc_length: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::MaxDescLength.as_key(),
         default_config.max_desc_length,
-        "Max string length of an invoice description.",
+        "Maximum length of a payment or invoice description.",
     )
     .dynamic();
 
@@ -337,7 +337,8 @@ async fn main() -> Result<(), anyhow::Error> {
         .setconfig_callback(setconfig_callback)
         .rpcmethod(
             "summars",
-            "Show summary of channels and optionally recent forwards",
+            "Show a summary of channels. Can also show closed channels, recent forwards, \
+            payments, and paid invoices.",
             summary,
         )
         .rpcmethod(
