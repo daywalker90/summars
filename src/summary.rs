@@ -75,6 +75,7 @@ use crate::{
     },
     util::{
         draw_chans_graph,
+        format_host_port,
         get_alias,
         is_active_state,
         make_channel_flags,
@@ -836,19 +837,22 @@ fn get_addrstr(getinfo: &GetinfoResponse) -> String {
     }
     match address {
         Some(a) => {
-            getinfo.id.to_string()
-                + "@"
-                + &a.address.unwrap_or("missing address".to_owned())
-                + ":"
-                + &a.port.to_string()
+            format!(
+                "{}@{}",
+                getinfo.id,
+                format_host_port(a.address.as_deref().unwrap_or("missing address"), a.port)
+            )
         }
         None => match bindaddr {
             Some(baddr) => {
-                getinfo.id.to_string()
-                    + "@"
-                    + &baddr.address.unwrap_or("missing address".to_owned())
-                    + ":"
-                    + &baddr.port.unwrap_or(9735).to_string()
+                format!(
+                    "{}@{}",
+                    getinfo.id,
+                    format_host_port(
+                        baddr.address.as_deref().unwrap_or("missing address"),
+                        baddr.port.unwrap_or(9735),
+                    )
+                )
             }
             None => "No addresses found!".to_owned(),
         },

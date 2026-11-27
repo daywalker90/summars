@@ -42,7 +42,10 @@ use crate::{
     },
 };
 #[cfg(feature = "hold")]
-use crate::{hold::hold_client::HoldClient, util::make_rpc_path};
+use crate::{
+    hold::hold_client::HoldClient,
+    util::{format_host_port, make_rpc_path},
+};
 
 mod config;
 mod forwards;
@@ -494,10 +497,13 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
         .identity(identity)
         .domain_name("hold");
 
-    let hold_channel = Endpoint::from_shared(format!("https://{hold_grpc_host}:{hold_grpc_port}"))?
-        .tls_config(tls_config)?
-        .keep_alive_while_idle(true)
-        .connect_lazy();
+    let hold_channel = Endpoint::from_shared(format!(
+        "https://{}",
+        format_host_port(hold_grpc_host, hold_grpc_port)
+    ))?
+    .tls_config(tls_config)?
+    .keep_alive_while_idle(true)
+    .connect_lazy();
     *plugin.state().hold_client.lock() = Some(HoldClient::new(hold_channel));
 
     Ok(())
