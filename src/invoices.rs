@@ -545,31 +545,36 @@ pub fn format_invoices(
 
     if config.max_desc_length < 0 {
         invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::description.to_string()))
-                .with(Format::content(replace_escaping_chars))
-                .with(
-                    Width::wrap(usize::try_from(config.max_desc_length.unsigned_abs())?)
-                        .keep_words(true),
-                ),
-        );
-    } else {
-        invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::description.to_string()))
-                .with(Format::content(replace_escaping_chars))
-                .with(Width::truncate(usize::try_from(config.max_desc_length)?).suffix("[..]")),
-        );
-    }
-
-    if config.max_label_length < 0 {
-        invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string())).with(
-                Width::wrap(usize::try_from(config.max_label_length.unsigned_abs())?)
+            Modify::new(
+                ByColumnName::new(InvoicesColumns::description.to_string()).not(Rows::first()),
+            )
+            .with(Format::content(replace_escaping_chars))
+            .with(
+                Width::wrap(usize::try_from(config.max_desc_length.unsigned_abs())?)
                     .keep_words(true),
             ),
         );
     } else {
         invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string()))
+            Modify::new(
+                ByColumnName::new(InvoicesColumns::description.to_string()).not(Rows::first()),
+            )
+            .with(Format::content(replace_escaping_chars))
+            .with(Width::truncate(usize::try_from(config.max_desc_length)?).suffix("[..]")),
+        );
+    }
+
+    if config.max_label_length < 0 {
+        invoicestable.with(
+            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string()).not(Rows::first()))
+                .with(
+                    Width::wrap(usize::try_from(config.max_label_length.unsigned_abs())?)
+                        .keep_words(true),
+                ),
+        );
+    } else {
+        invoicestable.with(
+            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string()).not(Rows::first()))
                 .with(Width::truncate(usize::try_from(config.max_label_length)?).suffix("[..]")),
         );
     }

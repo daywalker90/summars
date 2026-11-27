@@ -369,29 +369,39 @@ pub fn format_forwards(
 
     if config.max_alias_length < 0 {
         fwtable.with(
-            Modify::new(ByColumnName::new(ForwardsColumns::in_alias.to_string())).with(
+            Modify::new(
+                ByColumnName::new(ForwardsColumns::in_alias.to_string()).not(Rows::first()),
+            )
+            .with(
                 Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
                     .keep_words(true),
             ),
         );
     } else {
         fwtable.with(
-            Modify::new(ByColumnName::new(ForwardsColumns::in_alias.to_string()))
-                .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
+            Modify::new(
+                ByColumnName::new(ForwardsColumns::in_alias.to_string()).not(Rows::first()),
+            )
+            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
         );
     }
 
     if config.max_alias_length < 0 {
         fwtable.with(
-            Modify::new(ByColumnName::new(ForwardsColumns::out_alias.to_string())).with(
+            Modify::new(
+                ByColumnName::new(ForwardsColumns::out_alias.to_string()).not(Rows::first()),
+            )
+            .with(
                 Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
                     .keep_words(true),
             ),
         );
     } else {
         fwtable.with(
-            Modify::new(ByColumnName::new(ForwardsColumns::out_alias.to_string()))
-                .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
+            Modify::new(
+                ByColumnName::new(ForwardsColumns::out_alias.to_string()).not(Rows::first()),
+            )
+            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
         );
     }
 
