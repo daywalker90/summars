@@ -257,21 +257,30 @@ fn options_value_to_usize(name: &str, value: i64) -> Result<usize, Error> {
 }
 
 pub fn validateargs(args: serde_json::Value, config: &mut Config) -> Result<(), Error> {
-    let serde_json::Value::Object(map) = args else {
-        return Ok(());
-    };
+    match args {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let opt = Opt::from_key(&key)?;
 
-    for (key, value) in map {
-        let opt = Opt::from_key(&key)?;
+                if opt.is_internal() {
+                    return Err(anyhow!(
+                        "Setting {key} here does not make sense, please use a longer-lasting \
+                        method!"
+                    ));
+                }
 
-        if opt.is_internal() {
+                let parsed = parse_option(opt, &value)?;
+                check_option(config, opt, &parsed)?;
+            }
+        }
+        serde_json::Value::Array(arr) if arr.is_empty() => {}
+        serde_json::Value::Array(_) => {
             return Err(anyhow!(
-                "Setting {key} here does not make sense, please use a longer-lasting method!"
+                "Positional arguments are not supported; please pass named key=value arguments!"
             ));
         }
-
-        let parsed = parse_option(opt, &value)?;
-        check_option(config, opt, &parsed)?;
+        serde_json::Value::Null => {}
+        _ => return Err(anyhow!("Invalid arguments format!")),
     }
 
     check_options_dependencies(config)?;
@@ -453,5 +462,16 @@ mod tests {
             "test must be <= -5 or >= 5"
         );
         assert!(validate_i64_input_absolute(5, "test", 5).is_ok());
+    }
+
+    #[test]
+    fn test_validateargs_positional_and_dependencies() {
+        let mut config = Config::new();
+        assert!(validateargs(json!([]), &mut config).is_ok());
+        assert!(validateargs(json!(["24"]), &mut config).is_err());
+
+        config.forwards_limit = 10;
+        assert!(validateargs(json!([]), &mut config).is_err());
+        assert!(validateargs(json!({}), &mut config).is_err());
     }
 }
