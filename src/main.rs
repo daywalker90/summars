@@ -110,9 +110,9 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_sort_by: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::SortBy.as_key(),
         &default_sort_col,
-        "Sort by column name. Available values are: \
-        `OUT_SATS,IN_SATS,SCID,MAX_HTLC,FLAG,BASE,PPM,ALIAS,PEER_ID,\
-        UPTIME,HTLCS,STATE`",
+        "Sort by column name. Use `-` before the column name to reverse the sort. Available \
+        values are: `PERC_US,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,MIN_HTLC,MAX_HTLC,FLAG,BASE,\
+        IN_BASE,PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`",
     )
     .dynamic();
 
