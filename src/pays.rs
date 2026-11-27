@@ -274,15 +274,15 @@ async fn build_pays_table(
             fee_msat = Some(msats_sent.saturating_sub(amount_msat));
             fee_sats = Some(rounded_div_u64(fee_msat.unwrap(), 1_000));
             sats_requested = Some(rounded_div_u64(amount_msat, 1_000));
-
-            accumulate_totals(
-                is_self_pay,
-                fee_msat,
-                full_node_data,
-                amount_msat,
-                msats_sent,
-            );
         }
+
+        accumulate_totals(
+            is_self_pay,
+            fee_msat,
+            full_node_data,
+            msats_requested,
+            msats_sent,
+        );
 
         let (description_status, description) =
             get_pay_description_and_status(pay.description, pay.bolt11, pay.bolt12);
@@ -348,25 +348,27 @@ fn accumulate_totals(
     is_self_pay: bool,
     fee_msat: Option<u64>,
     full_node_data: &mut FullNodeData,
-    amount_msat: u64,
+    amount_msat: Option<u64>,
     amount_sent_msat: u64,
 ) {
     if is_self_pay {
-        accumulate_msat(
-            &mut full_node_data.totals.pays.self_fees_msat,
-            fee_msat.unwrap(),
-        );
-        accumulate_msat(
-            &mut full_node_data.totals.pays.self_amount_msat,
-            amount_msat,
-        );
+        if let Some(fee) = fee_msat {
+            accumulate_msat(&mut full_node_data.totals.pays.self_fees_msat, fee);
+        }
+        if let Some(amt) = amount_msat {
+            accumulate_msat(&mut full_node_data.totals.pays.self_amount_msat, amt);
+        }
         accumulate_msat(
             &mut full_node_data.totals.pays.self_amount_sent_msat,
             amount_sent_msat,
         );
     } else {
-        accumulate_msat(&mut full_node_data.totals.pays.fees_msat, fee_msat.unwrap());
-        accumulate_msat(&mut full_node_data.totals.pays.amount_msat, amount_msat);
+        if let Some(fee) = fee_msat {
+            accumulate_msat(&mut full_node_data.totals.pays.fees_msat, fee);
+        }
+        if let Some(amt) = amount_msat {
+            accumulate_msat(&mut full_node_data.totals.pays.amount_msat, amt);
+        }
         accumulate_msat(
             &mut full_node_data.totals.pays.amount_sent_msat,
             amount_sent_msat,
