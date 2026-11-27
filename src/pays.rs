@@ -477,20 +477,21 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
 
     if config.max_alias_length < 0 {
         paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::destination.to_string())).with(
-                Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
+            Modify::new(ByColumnName::new(PaysColumns::destination.to_string()).not(Rows::first()))
+                .with(
+                    Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
+                        .keep_words(true),
+                ),
         );
     } else {
         paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::destination.to_string()))
+            Modify::new(ByColumnName::new(PaysColumns::destination.to_string()).not(Rows::first()))
                 .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
         );
     }
     if config.max_desc_length < 0 {
         paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::description.to_string()))
+            Modify::new(ByColumnName::new(PaysColumns::description.to_string()).not(Rows::first()))
                 .with(Format::content(replace_escaping_chars))
                 .with(
                     Width::wrap(usize::try_from(config.max_desc_length.unsigned_abs())?)
@@ -499,7 +500,7 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
         );
     } else {
         paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::description.to_string()))
+            Modify::new(ByColumnName::new(PaysColumns::description.to_string()).not(Rows::first()))
                 .with(Format::content(replace_escaping_chars))
                 .with(Width::truncate(usize::try_from(config.max_desc_length)?).suffix("[..]")),
         );

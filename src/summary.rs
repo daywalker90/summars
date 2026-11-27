@@ -733,14 +733,15 @@ fn format_summary(config: &Config, sumtable: &mut Table) -> Result<(), Error> {
 
     if config.max_alias_length < 0 {
         sumtable.with(
-            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string())).with(
-                Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
+            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string()).not(Rows::first()))
+                .with(
+                    Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
+                        .keep_words(true),
+                ),
         );
     } else {
         sumtable.with(
-            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string()))
+            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string()).not(Rows::first()))
                 .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
         );
     }
@@ -985,15 +986,20 @@ fn format_closed_channels(
 
     if config.max_alias_length < 0 {
         closed_chans_table.with(
-            Modify::new(ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string())).with(
+            Modify::new(
+                ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string()).not(Rows::first()),
+            )
+            .with(
                 Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
                     .keep_words(true),
             ),
         );
     } else {
         closed_chans_table.with(
-            Modify::new(ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string()))
-                .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
+            Modify::new(
+                ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string()).not(Rows::first()),
+            )
+            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
         );
     }
 
