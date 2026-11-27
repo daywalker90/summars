@@ -354,19 +354,27 @@ macro_rules! impl_table_column {
                 let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
                 let parts: Vec<&str> = cleaned.split(',').filter(|s| !s.is_empty()).collect();
 
+                if parts.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "{} must contain at least one column!",
+                        $env_var
+                    ));
+                }
+
                 let mut seen = std::collections::HashSet::new();
+                let mut parsed = Vec::with_capacity(parts.len());
                 for &part in &parts {
-                    if !seen.insert(part) {
+                    let col = Self::parse_column(part)?;
+                    if !seen.insert(col) {
                         return Err(anyhow::anyhow!(
                             "Duplicate entry detected in {}: {}",
                             $env_var, part
                         ));
                     }
+                    parsed.push(col);
                 }
 
-                parts.iter()
-                    .map(|&s| Self::parse_column(s))
-                    .collect()
+                Ok(parsed)
             }
 
             // fn all_list_string() -> String {
