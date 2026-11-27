@@ -224,9 +224,9 @@ async fn process_hold_invoices(
     let mut index_helper = plugin.state().hold_pagination_helper.lock().clone();
 
     if config.invoices > index_helper.last_window {
-        index_helper.last_window = config.invoices;
         index_helper.first_index = 1;
     }
+    index_helper.last_window = config.invoices;
 
     log::debug!("first_index: {}", index_helper.first_index);
 
@@ -265,16 +265,26 @@ async fn process_hold_invoices(
             }
 
             let Some(inv_paid_at) = invoice.settled_at else {
+                log::warn!(
+                    "Skipping malformed paid hold invoice {}: missing settled_at",
+                    invoice.id
+                );
                 continue;
             };
 
             if inv_paid_at >= invoices_acc.cutoff_timestamp {
+                let msats_received = match sum_paid_hold_htlcs_msat(invoice.id, &invoice.htlcs) {
+                    Ok(msats) => msats,
+                    Err(e) => {
+                        log::warn!("Skipping malformed hold invoice {}: {e}", invoice.id);
+                        continue;
+                    }
+                };
                 full_node_data.totals.invoices.count += 1;
 
                 if invoice.id < new_first_index {
                     new_first_index = invoice.id;
                 }
-                let msats_received = invoice.htlcs.iter().map(|h| h.msat).sum();
                 accumulate_msat(
                     &mut full_node_data.totals.invoices.amount_received_msat,
                     msats_received,
@@ -302,7 +312,11 @@ async fn process_hold_invoices(
                         sats_received: rounded_div_u64(msats_received, 1_000),
                         description,
                         payment_hash: hex_encode(&invoice.payment_hash),
-                        preimage: hex_encode(&invoice.preimage.unwrap()),
+                        preimage: invoice
+                            .preimage
+                            .as_deref()
+                            .map(hex_encode)
+                            .unwrap_or_default(),
                     },
                 );
             }
@@ -316,6 +330,8 @@ async fn process_hold_invoices(
     log::debug!("last_index: {}", current_index - 1);
     if new_first_index < i64::MAX {
         index_helper.first_index = new_first_index;
+    } else {
+        index_helper.first_index = current_index;
     }
     log::debug!("new_first_index: {}", index_helper.first_index);
     log::debug!(
@@ -326,6 +342,55 @@ async fn process_hold_invoices(
 
     *plugin.state().hold_pagination_helper.lock() = index_helper;
     Ok(())
+}
+
+#[cfg(feature = "hold")]
+fn sum_paid_hold_htlcs_msat(invoice_id: i64, htlcs: &[crate::hold::Htlc]) -> Result<u64, Error> {
+    htlcs
+        .iter()
+        .filter(|h| h.state() == InvoiceState::Paid)
+        .try_fold(0_u64, |acc, h| {
+            acc.checked_add(h.msat).ok_or_else(|| {
+                anyhow!(
+                    "Hold invoice {invoice_id} paid HTLC amount overflow: {acc} + {}",
+                    h.msat
+                )
+            })
+        })
+}
+
+#[cfg(all(test, feature = "hold"))]
+mod hold_tests {
+    use super::*;
+
+    fn dummy_htlc(state: InvoiceState, msat: u64) -> crate::hold::Htlc {
+        crate::hold::Htlc {
+            id: 1,
+            state: state as i32,
+            scid: String::new(),
+            channel_id: 0,
+            msat,
+            created_at: 0,
+            cltv_expiry: None,
+        }
+    }
+
+    #[test]
+    fn test_sum_paid_hold_htlcs_msat() {
+        let htlcs = vec![
+            dummy_htlc(InvoiceState::Paid, 1_000),
+            dummy_htlc(InvoiceState::Cancelled, 5_000),
+            dummy_htlc(InvoiceState::Accepted, 2_000),
+            dummy_htlc(InvoiceState::Paid, 2_500),
+        ];
+        assert_eq!(sum_paid_hold_htlcs_msat(1, &htlcs).unwrap(), 3_500);
+
+        let overflowing = vec![
+            dummy_htlc(InvoiceState::Paid, u64::MAX),
+            dummy_htlc(InvoiceState::Paid, 1),
+        ];
+        assert!(sum_paid_hold_htlcs_msat(2, &overflowing).is_err());
+    }
 }
 
 #[cfg(feature = "hold")]
