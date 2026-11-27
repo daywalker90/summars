@@ -29,6 +29,19 @@ columns = [
     "PING",
 ]
 
+closed_channels_columns = [
+    "LAST_CONNECT",
+    "OUT_SATS",
+    "IN_SATS",
+    "TOTAL_SATS",
+    "SCID",
+    "PRIVATE",
+    "ALIAS",
+    "PEER_ID",
+    "HTLCS_SENT",
+    "CLOSE_CAUSE",
+]
+
 forwards_columns = [
     "received_time",
     "resolved_time",
@@ -37,7 +50,10 @@ forwards_columns = [
     "in_alias",
     "out_alias",
     "in_sats",
+    "in_msats",
     "out_sats",
+    "out_msats",
+    "fee_sats",
     "fee_msats",
     "eff_fee_ppm",
 ]
@@ -46,7 +62,10 @@ pay_columns = [
     "completed_at",
     "payment_hash",
     "sats_requested",
+    "msats_requested",
     "sats_sent",
+    "msats_sent",
+    "fee_sats",
     "fee_msats",
     "destination",
     "description",
@@ -58,6 +77,7 @@ invoice_columns = [
     "label",
     "description",
     "sats_received",
+    "msats_received",
     "payment_hash",
     "preimage",
 ]
@@ -156,21 +176,64 @@ def test_options(node_factory, get_plugin):  # noqa: F811
     assert scid != -1
     assert ppm < peer_id and peer_id < in_sats and in_sats < scid
 
+    for col in closed_channels_columns:
+        result = node.rpc.call(
+            "summars",
+            {"summars-closed-channels": 1, "summars-closed-channels-columns": col},
+        )
+        closed_tokens = result["result"].split("closed channels (")[1].split()
+        assert col in closed_tokens
+        for col2 in closed_channels_columns:
+            if col != col2:
+                assert col2 not in closed_tokens
+        result = node.rpc.call(
+            "summars",
+            {
+                "summars-closed-channels": 1,
+                "summars-closed-channels-columns": col.lower(),
+            },
+        )
+        closed_tokens = result["result"].split("closed channels (")[1].split()
+        assert col in closed_tokens
+        for col2 in closed_channels_columns:
+            if col != col2:
+                assert col2 not in closed_tokens
+
+    result = node.rpc.call(
+        "summars",
+        {
+            "summars-closed-channels": 1,
+            "summars-closed-channels-columns": "CLOSE_CAUSE,SCID,HTLCS_SENT,LAST_CONNECT",
+        },
+    )
+    closed_section = result["result"].split("closed channels (")[1]
+    close_cause = closed_section.find("CLOSE_CAUSE")
+    scid = closed_section.find("SCID")
+    htlcs_sent = closed_section.find("HTLCS_SENT")
+    last_connect = closed_section.find("LAST_CONNECT")
+    assert close_cause != -1
+    assert scid != -1
+    assert htlcs_sent != -1
+    assert last_connect != -1
+    assert close_cause < scid and scid < htlcs_sent and htlcs_sent < last_connect
+
     for col in pay_columns:
         result = node.rpc.call(
             "summars", {"summars-pays": 1, "summars-pays-columns": col}
         )
-        assert col in result["result"]
+        pays_tokens = result["result"].split("pays (")[1].split()
+        assert col in pays_tokens
         for col2 in pay_columns:
             if col != col2:
-                assert col2 not in result["result"]
+                assert col2 not in pays_tokens
         result = node.rpc.call(
             "summars", {"summars-pays": 1, "summars-pays-columns": col.upper()}
         )
-        assert col in result["result"]
+        pays_tokens = result["result"].split("pays (")[1].split()
+        assert col in pays_tokens
         for col2 in pay_columns:
             if col != col2:
-                assert col2 not in result["result"]
+                assert col2 not in pays_tokens
     result = node.rpc.call(
         "summars",
         {
@@ -194,18 +257,20 @@ def test_options(node_factory, get_plugin):  # noqa: F811
         result = node.rpc.call(
             "summars", {"summars-invoices": 1, "summars-invoices-columns": col}
         )
-        assert col in result["result"]
+        inv_tokens = result["result"].split("invoices (")[1].split()
+        assert col in inv_tokens
         for col2 in invoice_columns:
             if col != col2:
-                assert col2 not in result["result"]
+                assert col2 not in inv_tokens
         result = node.rpc.call(
             "summars",
             {"summars-invoices": 1, "summars-invoices-columns": col.upper()},
         )
-        assert col in result["result"]
+        inv_tokens = result["result"].split("invoices (")[1].split()
+        assert col in inv_tokens
         for col2 in invoice_columns:
             if col != col2:
-                assert col2 not in result["result"]
+                assert col2 not in inv_tokens
 
     result = node.rpc.call(
         "summars",
@@ -256,7 +321,7 @@ def test_options(node_factory, get_plugin):  # noqa: F811
     assert in_sats != -1
     assert in_channel != -1
     assert resolved_time != -1
-    assert paid_at != -1
+    assert out_channel != -1
     assert out_sats != -1
     assert (
         in_sats < in_channel
@@ -388,10 +453,26 @@ def test_option_errors(node_factory, get_plugin):  # noqa: F811
         node.rpc.call("summars", {"summars-columns": "test"})
     with pytest.raises(RpcError, match="Duplicate entry"):
         node.rpc.call("summars", {"summars-columns": "IN_SATS,IN_SATS"})
+    with pytest.raises(RpcError, match="Duplicate entry"):
+        node.rpc.call("summars", {"summars-columns": "IN_SATS,in_sats"})
+    with pytest.raises(RpcError, match="must contain at least one column"):
+        node.rpc.call("summars", {"summars-columns": ""})
     with pytest.raises(RpcError, match="not found in valid summars-columns names"):
         node.rpc.call("summars", {"summars-columns": "PRIVATE"})
     with pytest.raises(RpcError, match="not found in valid summars-columns names"):
         node.rpc.call("summars", {"summars-columns": "OFFLINE"})
+
+    with pytest.raises(
+        RpcError, match="not found in valid summars-closed-channels-columns names"
+    ):
+        node.rpc.call("summars", {"summars-closed-channels-columns": "test"})
+    with pytest.raises(RpcError, match="Duplicate entry"):
+        node.rpc.call(
+            "summars", {"summars-closed-channels-columns": "SCID,scid"}
+        )
+
+    with pytest.raises(RpcError, match="Positional arguments are not supported"):
+        node.rpc.call("summars", [1])
 
     with pytest.raises(
         RpcError, match="not found in valid summars-forwards-columns names"
@@ -495,11 +576,11 @@ def test_option_errors(node_factory, get_plugin):  # noqa: F811
     with pytest.raises(RpcError, match="could not parse Style"):
         node.rpc.call("summars", {"summars-flow-style": "TEST"})
 
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="needs to be a positive number"):
         node.rpc.call("summars", {"summars-forwards-limit": -1})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="needs to be a positive number"):
         node.rpc.call("summars", {"summars-pays-limit": -1})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="needs to be a positive number"):
         node.rpc.call("summars", {"summars-invoices-limit": -1})
 
     with pytest.raises(
@@ -566,13 +647,20 @@ def test_setconfig_options(node_factory, get_plugin):  # noqa: F811
     assert err.value.error["code"] == -32602
     assert (
         node.rpc.listconfigs("summars-utf8")["configs"]["summars-utf8"]["value_bool"]
-        != "test"
+        is True
     )
     node.rpc.setconfig("summars-utf8", False)
     assert (
         node.rpc.listconfigs("summars-utf8")["configs"]["summars-utf8"]["value_bool"]
         is False
     )
+
+    node.rpc.setconfig("summars-closed-channels-columns", "SCID,CLOSE_CAUSE")
+    result = node.rpc.call("summars", {"summars-closed-channels": 1})
+    closed_tokens = result["result"].split("closed channels (")[1].split()
+    assert "SCID" in closed_tokens
+    assert "CLOSE_CAUSE" in closed_tokens
+    assert "LAST_CONNECT" not in closed_tokens
 
 
 def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
@@ -604,7 +692,7 @@ def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
     bitcoind.generate_block(6)
     sync_blockheight(bitcoind, [l1, l2, l3])
 
-    chans = l1.rpc.listpeerchannels(l2.info["id"])["channels"]
+    chans = l1.rpc.listpeerchannels()["channels"]
 
     for chan in chans:
         if chan["private"]:
@@ -628,7 +716,8 @@ def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
     assert "1 channel filtered" in result["result"]
 
     result = l1.rpc.call("summars", {"summars-exclude-states": "ONLINE"})
-    assert "_]" not in result["result"]
+    assert "[__" not in result["result"]
+    assert "[P_" not in result["result"]
     assert "2 channels filtered" in result["result"]
 
     result = l1.rpc.call("summars", {"summars-exclude-states": "ok"})
@@ -644,7 +733,8 @@ def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
     assert "1 channel filtered" in result["result"]
 
     result = l1.rpc.call("summars", {"summars-exclude-states": "online"})
-    assert "_]" not in result["result"]
+    assert "[__" not in result["result"]
+    assert "[P_" not in result["result"]
     assert "2 channels filtered" in result["result"]
 
     l3.stop()
@@ -657,14 +747,19 @@ def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
         )
     )
     result = l1.rpc.call("summars", {"summars-exclude-states": "OFFLINE"})
-    assert "O]" not in result["result"]
+    assert "[_O" not in result["result"]
+    assert "[PO" not in result["result"]
     assert "1 channel filtered" in result["result"]
 
     result = l1.rpc.call("summars", {"summars-exclude-states": "offline"})
-    assert "O]" not in result["result"]
+    assert "[_O" not in result["result"]
+    assert "[PO" not in result["result"]
     assert "1 channel filtered" in result["result"]
 
-    l1.rpc.close(chans[0]["short_channel_id"])
+    l2_scid = only_one(l1.rpc.listpeerchannels(l2.info["id"])["channels"])[
+        "short_channel_id"
+    ]
+    l1.rpc.close(l2_scid)
 
     wait_for(
         lambda: (
@@ -675,6 +770,20 @@ def test_chanstates(node_factory, bitcoind, get_plugin):  # noqa: F811
     result = l1.rpc.call("summars")
     assert "CLOSINGD_DONE" in result["result"]
     assert "OK" in result["result"]
+
+    bitcoind.generate_block(100)
+    sync_blockheight(bitcoind, [l1, l2])
+    wait_for(lambda: len(l1.rpc.listclosedchannels()["closedchannels"]) == 1)
+
+    result = l1.rpc.call("summars", {"summars-closed-channels": 5})
+    assert "closed channels (last 1/5):" in result["result"]
+    assert l2_scid in result["result"]
+
+    result_json = l1.rpc.call(
+        "summars", {"summars-closed-channels": 5, "summars-json": True}
+    )
+    assert len(result_json["closed_channels"]) == 1
+    assert result_json["closed_channels"][0]["scid"] == l2_scid
 
 
 def test_flowtables(node_factory, bitcoind, get_plugin):  # noqa: F811
