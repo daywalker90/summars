@@ -201,7 +201,7 @@ You can mix these methods and if you set the same option with different methods,
 ### Formatting
 * ``summars-locale`` Set locale for number and date formatting. Default is the systems locale with ``en-US`` as fallback, if it could not be detected.
 * ``summars-utf8`` Switch on/off special characters in node aliases. Off replaces special characters with a ``?``. Default is ``true`` (on)
-* ``summars-style`` Set the table style for the summary table. Valid values are: ``ascii``, ``modern``, ``sharp``, ``rounded``, ``extended``, ``psql``, ``markdown``, ``re_structured_text``, ``dots``, ``ascii_rounded``, ``blank``, ``empty``. You can see previews here: [tabled-styles](https://github.com/zhiburt/tabled/?tab=readme-ov-file#styles). Default is ``modern``
+* ``summars-style`` Set the table style for the summary table. Valid values are: ``ascii``, ``modern``, ``sharp``, ``rounded``, ``extended``, ``psql``, ``markdown``, ``re_structured_text``, ``dots``, ``ascii_rounded``, ``blank``, ``empty``. You can see previews here: [tabled-styles](https://github.com/zhiburt/tabled/?tab=readme-ov-file#styles). Default is ``psql``
 * ``summars-flow-style`` Same as ``summars-style`` but for the "flow" tables (forwards/pays/invoices). Default is ``blank``
 * ``summars-max-alias-length`` How long aliases are allowed to be before they get cut off. If you use a negative value (e.g. ``-20``) it will use wrapping at that length instead. Default is ``20``
 * ``summars-max-description-length`` How long descriptions are allowed to be before they get cut off. If you use a negative value (e.g. ``-30``) it will use wrapping at that length instead. Default is ``30``
