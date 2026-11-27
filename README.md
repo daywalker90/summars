@@ -27,6 +27,8 @@ A Core Lightning plugin that shows a summary of your channels. It can also show 
 * [Thanks](#thanks)
 
 # Installation
+Supported Core Lightning version: `v26.06` (see CI badges above).
+
 For general plugin installation instructions see the plugins repo [README.md](https://github.com/lightningd/plugins/blob/master/README.md#Installation)
 
 Release binaries for
@@ -155,12 +157,12 @@ channels_flags=P:private O:offline S:spliceable
 ```
 
 # Supported plugins
-- [hold](https://github.com/BoltzExchange/hold) `v0.3.3+` is supported and their paid invoices will show up in the invoices table just like normal CLN invoices but all with the same label: `holdinvoice`. `summars` uses the grpc server of hold to fetch invoices. Note on performance: `summars` goes through all holdinvoices starting from id 1 and remembers the earliest index necessary for your invoices time window. It has to remember the earliest index of any `accepted` or `unpaid` invoice aswell since they might get paid in the future and it might happen that a very old `accepted` or `unpaid` invoice exists and `summars` has to start at that index every time. So for best performance make sure every holdinvoice resolves to `paid` or `cancelled` in a timely manner.
+- [hold](https://github.com/BoltzExchange/hold) `v0.3.3+` is supported and their paid invoices will show up in the invoices table just like normal CLN invoices but all with the same label: `holdinvoice`. `summars` uses the grpc server of hold to fetch invoices. Note on performance: `summars` goes through all holdinvoices starting from id 1 and remembers the earliest index necessary for your invoices time window. It has to remember the earliest index of any `accepted` or `unpaid` invoice as well since they might get paid in the future and it might happen that a very old `accepted` or `unpaid` invoice exists and `summars` has to start at that index every time. So for best performance make sure every holdinvoice resolves to `paid` or `cancelled` in a timely manner.
 
 # How to set options
-``summars`` is a dynamic plugin with dynamic options, so you can start it after CLN is already running and modify it's options after the plugin is started. There are three different methods of setting the options:
+``summars`` is a dynamic plugin with dynamic options, so you can start it after CLN is already running and modify its options after the plugin is started. There are three different methods of setting the options:
 
-1. Running the ``summars`` command. This only sets the options temporarily for this one execution of ``summars`` and there are some exceptions for options that don't make sense here.
+1. Run the ``summars`` command with named ``key=value`` arguments. Do not use positional arguments. These options apply only to that single ``summars`` call. You cannot set background task options here (``summars-refresh-alias``, ``summars-availability-interval``, ``summars-availability-window``).
 
 * Example: ``lightning-cli summars summars-forwards=6``
 
@@ -183,13 +185,13 @@ You can mix these methods and if you set the same option with different methods,
 * ``summars-closed-channels`` List the last x closed channels. They are sorted by ``last_stable_connection`` which might not be consistent with the time they hit the blockchain but it's the only time we can easily get. Default is ``0`` (disabled)
 * ``summars-closed-channels-columns`` Comma-separated list of enabled columns in the closed channels table. Also dictates order of columns. Valid columns: ``LAST_CONNECT``, ``OUT_SATS``, ``IN_SATS``, ``TOTAL_SATS``, ``SCID``, ``PRIVATE``, ``ALIAS``, ``PEER_ID``, ``HTLCS_SENT``, ``CLOSE_CAUSE``. Default columns: ``LAST_CONNECT``, ``OUT_SATS``, ``IN_SATS``, ``SCID``, ``PRIVATE``, ``ALIAS``, ``PEER_ID``, ``HTLCS_SENT``, ``CLOSE_CAUSE``
 ### Forwards table
-* ``summars-forwards`` List successfull forwards of the last x hours. Default is ``0`` hours (disabled)
+* ``summars-forwards`` List successful forwards of the last x hours. Default is ``0`` hours (disabled)
 * ``summars-forwards-limit`` Additionally limit the amount of entries shown by ``summars-forwards``. Default is ``0`` (off)
 * ``summars-forwards-columns`` Comma-separated list of enabled columns in the forwards table. Also dictates order of columns. Valid columns: ``received_time``, ``resolved_time``, ``in_channel``, ``out_channel``, ``in_alias``, ``out_alias``, ``in_sats``, ``in_msats``, ``out_sats``, ``out_msats``, ``fee_sats``, ``fee_msats``, ``eff_fee_ppm``. Default columns: ``resolved_time``, ``in_alias``, ``out_alias``, ``in_sats``, ``out_sats``, ``fee_msats``
 * ``summars-forwards-filter-amount-msat`` Filter forwards where **in** amount is smaller than or equal to x msat and show a summary of those forwards instead. Default is ``-1`` (disabled)
 * ``summars-forwards-filter-fee-msat`` Filter forwards where **fee** amount is smaller than or equal to x msat and show a summary of those forwards instead. Default is ``-1`` (disabled)
 ### Pays table
-* ``summars-pays`` List successfull payments of the last x hours. Default is ``0`` hours (disabled)
+* ``summars-pays`` List successful payments of the last x hours. Default is ``0`` hours (disabled)
 * ``summars-pays-limit`` Additionally limit the amount of entries shown by ``summars-pays``. Default is ``0`` (off)
 * ``summars-pays-columns`` Comma-separated list of enabled columns in the pays table. Also dictates order of columns. Valid columns: ``completed_at``, ``payment_hash``, ``sats_requested``, ``msats_requested``, ``sats_sent``, ``msats_sent``, ``fee_sats``, ``fee_msats``, ``destination``, ``description``, ``preimage``. Default columns are: ``completed_at``, ``payment_hash``, ``sats_sent``, ``fee_sats``, ``destination``. :warning: When you enable ``description``, ``summars`` decodes BOLT11 descriptions locally. BOLT12 payments without a stored description need one extra ``decode`` RPC call for each shown payment. This can slow down ``summars`` if you have many BOLT12 payments in your time window.
 ### Invoices table
@@ -198,17 +200,17 @@ You can mix these methods and if you set the same option with different methods,
 * ``summars-invoices-columns`` Comma-separated list of enabled columns in the invoices table. Also dictates order of columns. Valid columns: ``paid_at``, ``label``, ``description``, ``sats_received``, ``msats_received``, ``payment_hash``, ``preimage``. Default columns are: ``paid_at``, ``label``, ``sats_received``, ``payment_hash``
 * ``summars-invoices-filter-amount-msat`` Filter invoices where **received** amount is smaller than or equal to x msat and show a summary of those invoices instead. Default is ``-1`` (disabled)
 ### Background tasks
-* ``summars-refresh-alias`` How many hours between refreshing the node aliases in memory. Default is ``24`` hours
-* ``summars-availability-interval`` How often the availability should be calculated. Default is ``300`` seconds
-* ``summars-availability-window`` How many hours the availability should be averaged over. Default is ``72`` hours
+* ``summars-refresh-alias`` Hours between refreshing node aliases in memory. Minimum is ``1``. Default is ``24`` hours.
+* ``summars-availability-interval`` Seconds between availability calculations. Minimum is ``1``. Default is ``300`` seconds.
+* ``summars-availability-window`` Window in hours to average availability. Minimum is ``1``. Default is ``72`` hours.
 ### Formatting
-* ``summars-locale`` Set locale for number and date formatting. Default is the systems locale with ``en-US`` as fallback, if it could not be detected.
+* ``summars-locale`` Set the locale for number and date formatting. Default is the system locale, or ``en-US`` if detection fails.
 * ``summars-utf8`` Switch on/off special characters in node aliases. Off replaces special characters with a ``?``. Default is ``true`` (on)
 * ``summars-style`` Set the table style for the summary table. Valid values are: ``ascii``, ``modern``, ``sharp``, ``rounded``, ``extended``, ``psql``, ``markdown``, ``re_structured_text``, ``dots``, ``ascii_rounded``, ``blank``, ``empty``. You can see previews here: [tabled-styles](https://github.com/zhiburt/tabled/?tab=readme-ov-file#styles). Default is ``psql``
 * ``summars-flow-style`` Same as ``summars-style`` but for the "flow" tables (forwards/pays/invoices). Default is ``blank``
-* ``summars-max-alias-length`` How long aliases are allowed to be before they get cut off. If you use a negative value (e.g. ``-20``) it will use wrapping at that length instead. Default is ``20``
-* ``summars-max-description-length`` How long descriptions are allowed to be before they get cut off. If you use a negative value (e.g. ``-30``) it will use wrapping at that length instead. Default is ``30``
-* ``summars-max-label-length`` How long invoice labels are allowed to be before they get cut off. If you use a negative value (e.g. ``-30``) it will use wrapping at that length instead. Default is ``30``
+* ``summars-max-alias-length`` Maximum length of an alias before truncation. Must be ``<= -5`` or ``>= 5``. Use a negative value (for example, ``-20``) to wrap text at that length instead. Default is ``20``.
+* ``summars-max-description-length`` Maximum length of a description before truncation. Must be ``<= -5`` or ``>= 5``. Use a negative value (for example, ``-30``) to wrap text at that length instead. Default is ``30``.
+* ``summars-max-label-length`` Maximum length of an invoice label before truncation. Must be ``<= -5`` or ``>= 5``. Use a negative value (for example, ``-30``) to wrap text at that length instead. Default is ``30``.
 ### Misc
 * ``summars-json`` Set output to json format. Default is ``false``
 
