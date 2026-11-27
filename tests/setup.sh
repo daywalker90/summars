@@ -69,21 +69,31 @@ else
 fi
 
 # Need holdinvoice for some tests
-HOLDINVOICE_VERSION="0.3.3"
+HOLDINVOICE_MACOS_VERSION="0.3.3"
 if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    HOLDINVOICE_ARCHIVE="hold-linux-amd64.tar.gz"
-    HOLDINVOICE_REPO="BoltzExchange/hold"
-    HOLDINVOICE_BINARY="hold-linux-amd64"
+    case $(uname -m) in
+        x86_64)
+            hold_arch="amd64"
+            ;;
+        aarch64)
+            hold_arch="arm64"
+            ;;
+        *)
+            echo "Unsupported Linux architecture for hold: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+    HOLDINVOICE_ARCHIVE="hold-linux-${hold_arch}.tar.gz"
+    HOLDINVOICE_BINARY="hold-linux-${hold_arch}"
+    HOLDINVOICE_FILE_URL="https://github.com/BoltzExchange/hold/releases/latest/download/${HOLDINVOICE_ARCHIVE}"
 elif [[ "$OSTYPE" == "darwin"* ]]; then
-    HOLDINVOICE_ARCHIVE="hold-darwin-v${HOLDINVOICE_VERSION}.tar.gz"
-    HOLDINVOICE_REPO="daywalker90/hold-macos-build"
+    HOLDINVOICE_ARCHIVE="hold-darwin-v${HOLDINVOICE_MACOS_VERSION}.tar.gz"
     HOLDINVOICE_BINARY="hold-darwin"
+    HOLDINVOICE_FILE_URL="https://github.com/daywalker90/hold-macos-build/releases/download/v${HOLDINVOICE_MACOS_VERSION}/${HOLDINVOICE_ARCHIVE}"
 else
     echo "Unsupported operating system: $OSTYPE" >&2
     exit 1
 fi
-
-HOLDINVOICE_FILE_URL="https://github.com/${HOLDINVOICE_REPO}/releases/download/v$HOLDINVOICE_VERSION/$HOLDINVOICE_ARCHIVE"
 
 if ! curl -fL --retry 3 --retry-delay 3 "$HOLDINVOICE_FILE_URL" -o "$script_dir/$HOLDINVOICE_ARCHIVE"; then
     echo "Error downloading the file from $HOLDINVOICE_FILE_URL" >&2
@@ -96,12 +106,3 @@ if ! tar -xzvf "$script_dir/$HOLDINVOICE_ARCHIVE" -C "$script_dir"; then
 fi
 
 mv "$script_dir/build/${HOLDINVOICE_BINARY}" "$script_dir/hold"
-
-proto_path="$script_dir/../proto"
-if [ -d "$proto_path" ]; then
-    # Generate grpc files
-    if ! uv run python -m grpc_tools.protoc --proto_path="$proto_path" --python_out=$script_dir --grpc_python_out=$script_dir $proto_path/*.proto; then
-        echo "Error generating grpc files" >&2
-        exit 1
-    fi
-fi

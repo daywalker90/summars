@@ -147,10 +147,6 @@ jobs:
           ./setup.sh
           cd ..
         else
-          if [ -d "proto" ]; then
-            uv run python -m grpc_tools.protoc --proto_path="proto" --python_out="tests" --grpc_python_out="tests" proto/*.proto
-          fi
-
           url=$(curl -f --retry 3 --retry-delay 3 -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/BoltzExchange/hold/releases/latest \
             | jq '.assets[] | select(.name | endswith("linux-amd64.tar.gz")) | .browser_download_url' \
             | tr -d '\"')
