@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     time::Duration,
 };
@@ -35,7 +35,6 @@ use crate::{
 pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
     let now = Instant::now();
     log::info!("Starting alias map refresh");
-    plugin.state().alias_map.lock().clear();
 
     let rpc_path = make_rpc_path(&plugin);
     let mut rpc = ClnRpc::new(&rpc_path).await?;
@@ -78,6 +77,8 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
     let peer_count = peer_ids.len();
 
     let mut miss_count: usize = 0;
+    let mut new_alias_map: BTreeMap<PublicKey, String> = BTreeMap::new();
+    let mut new_node_features: HashMap<PublicKey, Vec<u16>> = HashMap::with_capacity(peer_count);
 
     for peer_id in peer_ids {
         let node_response = rpc
@@ -107,17 +108,12 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
             }
         };
         log::debug!("got bitset for {peer_id}: {feature_bits:?}");
-        plugin
-            .state()
-            .node_features
-            .lock()
-            .insert(peer_id, feature_bits);
-        plugin
-            .state()
-            .alias_map
-            .lock()
-            .insert(peer_id, alias.to_owned());
+        new_node_features.insert(peer_id, feature_bits);
+        new_alias_map.insert(peer_id, alias.to_owned());
     }
+
+    *plugin.state().node_features.lock() = new_node_features;
+    *plugin.state().alias_map.lock() = new_alias_map;
 
     let alias_refresh_freq = plugin.state().config.lock().refresh_alias;
 

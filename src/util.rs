@@ -241,6 +241,19 @@ pub async fn get_alias(
                     Some(newalias) => newalias,
                     None => NO_ALIAS_SET,
                 };
+                let features = node.features.as_deref().unwrap_or("");
+                let feature_bits = match set_bits(features) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        log::info!("Error reading feature bits: {e}");
+                        Vec::new()
+                    }
+                };
+                plugin
+                    .state()
+                    .node_features
+                    .lock()
+                    .insert(peer_id, feature_bits);
                 plugin
                     .state()
                     .alias_map
@@ -249,6 +262,11 @@ pub async fn get_alias(
                 Ok(new_alias.to_owned())
             } else {
                 let new_alias = NODE_GOSSIP_MISS;
+                plugin
+                    .state()
+                    .node_features
+                    .lock()
+                    .insert(peer_id, Vec::new());
                 plugin
                     .state()
                     .alias_map
