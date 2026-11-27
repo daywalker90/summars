@@ -469,7 +469,8 @@ pub struct ClosedChannels {
     pub peer_id: Option<String>,
     pub htlcs_sent: u64,
     pub close_cause: String,
-    pub last_connect: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_connect: Option<u64>,
 }
 
 #[derive(
@@ -494,7 +495,7 @@ impl_table_column!(
     ClosedChannelsColumns,
     env_var = Opt::ClosedChannelsColumns.as_key(),
     exclude_default = [TOTAL_SATS],
-    numerical = [OUT_SATS, IN_SATS, TOTAL_SATS],
+    numerical = [OUT_SATS, IN_SATS, TOTAL_SATS, HTLCS_SENT],
     optional_numerical = [],
 );
 
