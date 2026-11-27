@@ -132,6 +132,7 @@ pub async fn summary(
 
     let max_chan_sides: Vec<u64> = peer_channels
         .iter()
+        .filter(|channel| !is_chan_filtered(&config, channel))
         .flat_map(|channel| {
             vec![
                 Amount::msat(&channel.to_us_msat.unwrap_or(Amount::from_msat(0))),
