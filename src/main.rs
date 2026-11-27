@@ -76,7 +76,6 @@ async fn main() -> Result<(), anyhow::Error> {
     log_panics::init();
     let state = PluginState::new();
     let default_config = state.config.lock().clone();
-    let confplugin;
 
     let default_columns = SummaryColumns::to_list_string(&default_config.columns);
     let opt_columns: DefaultStringConfigOption = ConfigOption::new_str_with_default(
@@ -306,7 +305,7 @@ async fn main() -> Result<(), anyhow::Error> {
     )
     .dynamic();
 
-    match Builder::new(tokio::io::stdin(), tokio::io::stdout())
+    let confplugin = match Builder::new(tokio::io::stdin(), tokio::io::stdout())
         .option(opt_columns)
         .option(opt_closed_channels)
         .option(opt_closed_channels_columns)
@@ -357,10 +356,10 @@ async fn main() -> Result<(), anyhow::Error> {
             };
             log::info!("read startup options done");
 
-            confplugin = plugin;
+            plugin
         }
         None => return Err(anyhow!("Error configuring the plugin!")),
-    }
+    };
     match confplugin.start(state).await {
         Ok(plugin) => {
             #[cfg(feature = "hold")]
@@ -414,7 +413,7 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
         .await?;
 
     let Some(hold_grpc_host_configs) = hold_grpc_host_response.get("configs") else {
-        return Err(anyhow!("Unsopprted listconfigs response!"));
+        return Err(anyhow!("Unsupported listconfigs response!"));
     };
     let Some(hold_grpc_host_config) = hold_grpc_host_configs.get("hold-grpc-host") else {
         return Err(anyhow!("hold-grpc-host config not found"));
@@ -423,14 +422,14 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
         return Err(anyhow!("hold-grpc-host config not a string"));
     };
     let Some(hold_grpc_host) = hold_grpc_host_value.as_str() else {
-        return Err(anyhow!("hold-grpc-host config not convertable to string"));
+        return Err(anyhow!("hold-grpc-host config not convertible to string"));
     };
 
     let hold_grpc_port_response: serde_json::Value = rpc
         .call_raw("listconfigs", &json!({"config": "hold-grpc-port"}))
         .await?;
     let Some(hold_grpc_port_configs) = hold_grpc_port_response.get("configs") else {
-        return Err(anyhow!("Unsopprted listconfigs response!"));
+        return Err(anyhow!("Unsupported listconfigs response!"));
     };
     let Some(hold_grpc_port_config) = hold_grpc_port_configs.get("hold-grpc-port") else {
         return Err(anyhow!("hold-grpc-port config not found"));
@@ -441,7 +440,7 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
     let hold_grpc_port = if let Some(hgh) = hold_grpc_port_value.as_u64() {
         u16::try_from(hgh)?
     } else {
-        return Err(anyhow!("hold-grpc-port config not convertable to integer"));
+        return Err(anyhow!("hold-grpc-port config not convertible to integer"));
     };
 
     let cert_dir = PathBuf::from_str(&plugin.configuration().lightning_dir)?.join("hold");
