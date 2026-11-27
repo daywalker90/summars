@@ -478,3 +478,23 @@ fn test_timestamp_non_gregorian_locales() {
 pub fn make_rpc_path(plugin: &Plugin<PluginState>) -> PathBuf {
     Path::new(&plugin.configuration().lightning_dir).join(plugin.configuration().rpc_file)
 }
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[test]
+fn test_format_host_port() {
+    assert_eq!(format_host_port("127.0.0.1", 9735), "127.0.0.1:9735");
+    assert_eq!(format_host_port("::1", 9292), "[::1]:9292");
+    assert_eq!(format_host_port("2001:db8::1", 9735), "[2001:db8::1]:9735");
+    assert_eq!(format_host_port("[::1]", 9292), "[::1]:9292");
+    assert_eq!(
+        format_host_port("example.onion", 9735),
+        "example.onion:9735"
+    );
+}
