@@ -223,11 +223,9 @@ fn validate_i64_as_u64_input(n: i64) -> Option<u64> {
     if n < 0 { None } else { Some(n as u64) }
 }
 
-fn validate_i64_input_absolute(n: i64, var_name: &str, gteq: i64) -> Result<i64, Error> {
-    if n.abs() < gteq {
-        return Err(anyhow!(
-            "{var_name} must be greater than or equal to |{gteq}|"
-        ));
+fn validate_i64_input_absolute(n: i64, var_name: &str, gteq: u64) -> Result<i64, Error> {
+    if n.unsigned_abs() < gteq {
+        return Err(anyhow!("{var_name} must be <= -{gteq} or >= {gteq}"));
     }
 
     Ok(n)
@@ -422,5 +420,38 @@ fn check_options_dependencies(config: &Config) -> Result<(), Error> {
 }
 
 fn is_valid_hour_timestamp(val: u64) -> bool {
-    Utc::now().timestamp().unsigned_abs() > val * 60 * 60
+    val.checked_mul(60 * 60)
+        .is_some_and(|secs| Utc::now().timestamp().unsigned_abs() > secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_valid_hour_timestamp_overflow() {
+        assert!(is_valid_hour_timestamp(0));
+        assert!(is_valid_hour_timestamp(24));
+        assert!(!is_valid_hour_timestamp(u64::MAX));
+        assert!(!is_valid_hour_timestamp(i64::MAX as u64));
+    }
+
+    #[test]
+    fn test_validate_i64_input_absolute_min() {
+        assert!(validate_i64_input_absolute(i64::MIN, "test", 5).is_ok());
+        assert!(validate_i64_input_absolute(-5, "test", 5).is_ok());
+        assert_eq!(
+            validate_i64_input_absolute(-4, "test", 5)
+                .unwrap_err()
+                .to_string(),
+            "test must be <= -5 or >= 5"
+        );
+        assert_eq!(
+            validate_i64_input_absolute(4, "test", 5)
+                .unwrap_err()
+                .to_string(),
+            "test must be <= -5 or >= 5"
+        );
+        assert!(validate_i64_input_absolute(5, "test", 5).is_ok());
+    }
 }
