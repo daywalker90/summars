@@ -81,9 +81,18 @@ pub async fn gather_pays_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = Utc::now().timestamp().unsigned_abs();
-    let config_pays_sec = config.pays * 60 * 60;
-    let cutoff_timestamp = now_utc - config_pays_sec;
+    let now_utc = u64::try_from(Utc::now().timestamp())
+        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
+    let config_pays_sec = config
+        .pays
+        .checked_mul(60 * 60)
+        .ok_or_else(|| anyhow!("summars-pays overflow: `{}` hours", config.pays))?;
+    let cutoff_timestamp = now_utc.checked_sub(config_pays_sec).ok_or_else(|| {
+        anyhow!(
+            "summars-pays (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
+            config.pays
+        )
+    })?;
 
     let oldest_updated = now_utc;
 

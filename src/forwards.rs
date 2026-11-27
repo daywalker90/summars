@@ -75,9 +75,18 @@ pub async fn gather_forwards_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = Utc::now().timestamp().unsigned_abs();
-    let config_forwards_sec = config.forwards * 60 * 60;
-    let cutoff_timestamp = now_utc - config_forwards_sec;
+    let now_utc = u64::try_from(Utc::now().timestamp())
+        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
+    let config_forwards_sec = config
+        .forwards
+        .checked_mul(60 * 60)
+        .ok_or_else(|| anyhow!("summars-forwards overflow: `{}` hours", config.forwards))?;
+    let cutoff_timestamp = now_utc.checked_sub(config_forwards_sec).ok_or_else(|| {
+        anyhow!(
+            "summars-forwards (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
+            config.forwards
+        )
+    })?;
 
     let chanmap: BTreeMap<ShortChannelId, ListpeerchannelsChannels> = peer_channels
         .iter()

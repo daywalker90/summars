@@ -461,23 +461,23 @@ def test_option_errors(node_factory, get_plugin):  # noqa: F811
 
     with pytest.raises(RpcError, match="not a valid integer"):
         node.rpc.call("summars", {"summars-max-alias-length": "TEST"})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-alias-length": -1})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-alias-length": 4})
 
     with pytest.raises(RpcError, match="not a valid integer"):
         node.rpc.call("summars", {"summars-max-description-length": "TEST"})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-description-length": -1})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-description-length": 4})
 
     with pytest.raises(RpcError, match="not a valid integer"):
         node.rpc.call("summars", {"summars-max-label-length": "TEST"})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-label-length": -1})
-    with pytest.raises(RpcError, match="must be greater than or equal to |"):
+    with pytest.raises(RpcError, match="must be <= -5 or >= 5"):
         node.rpc.call("summars", {"summars-max-label-length": 4})
 
     with pytest.raises(RpcError, match="not a valid boolean"):

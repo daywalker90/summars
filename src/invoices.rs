@@ -83,9 +83,18 @@ pub async fn gather_invoices_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = Utc::now().timestamp().unsigned_abs();
-    let config_invoices_sec = config.invoices * 60 * 60;
-    let cutoff_timestamp = now_utc - config_invoices_sec;
+    let now_utc = u64::try_from(Utc::now().timestamp())
+        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
+    let config_invoices_sec = config
+        .invoices
+        .checked_mul(60 * 60)
+        .ok_or_else(|| anyhow!("summars-invoices overflow: `{}` hours", config.invoices))?;
+    let cutoff_timestamp = now_utc.checked_sub(config_invoices_sec).ok_or_else(|| {
+        anyhow!(
+            "summars-invoices (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
+            config.invoices
+        )
+    })?;
 
     let oldest_updated = now_utc;
 
