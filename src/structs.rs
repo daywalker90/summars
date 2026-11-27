@@ -807,7 +807,7 @@ impl Display for ShortChannelState {
             ChannelState::FUNDING_SPEND_SEEN => write!(f, "FUNDING_SPEND"),
             ChannelState::ONCHAIN => write!(f, "ONCHAIN"),
             ChannelState::DUALOPEND_OPEN_INIT => write!(f, "DUAL_OPEN"),
-            ChannelState::DUALOPEND_OPEN_COMMITTED => write!(f, "DUAL_COMITTED"),
+            ChannelState::DUALOPEND_OPEN_COMMITTED => write!(f, "DUAL_COMMITTED"),
             ChannelState::DUALOPEND_OPEN_COMMIT_READY => {
                 write!(f, "DUAL_COMMIT_RDY")
             }
@@ -831,7 +831,9 @@ impl FromStr for ShortChannelState {
             "funding_spend" => Ok(ShortChannelState(ChannelState::FUNDING_SPEND_SEEN)),
             "onchain" => Ok(ShortChannelState(ChannelState::ONCHAIN)),
             "dual_open" => Ok(ShortChannelState(ChannelState::DUALOPEND_OPEN_INIT)),
-            "dual_comitted" => Ok(ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMITTED)),
+            "dual_committed" | "dual_comitted" => {
+                Ok(ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMITTED))
+            }
             "dual_commit_rdy" => Ok(ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMIT_READY)),
             "dual_await" => Ok(ShortChannelState(ChannelState::DUALOPEND_AWAITING_LOCKIN)),
             "await_splice" => Ok(ShortChannelState(ChannelState::CHANNELD_AWAITING_SPLICE)),
@@ -889,7 +891,7 @@ mod tests {
         let funding_spend = ShortChannelState(ChannelState::FUNDING_SPEND_SEEN).to_string();
         let onchain = ShortChannelState(ChannelState::ONCHAIN).to_string();
         let dual_open = ShortChannelState(ChannelState::DUALOPEND_OPEN_INIT).to_string();
-        let dual_comitted = ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMITTED).to_string();
+        let dual_committed = ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMITTED).to_string();
         let dual_commit_rdy =
             ShortChannelState(ChannelState::DUALOPEND_OPEN_COMMIT_READY).to_string();
         let dual_await = ShortChannelState(ChannelState::DUALOPEND_AWAITING_LOCKIN).to_string();
@@ -936,7 +938,11 @@ mod tests {
             ChannelState::DUALOPEND_OPEN_INIT
         );
         assert_eq!(
-            dual_comitted.parse::<ShortChannelState>().unwrap().0,
+            dual_committed.parse::<ShortChannelState>().unwrap().0,
+            ChannelState::DUALOPEND_OPEN_COMMITTED
+        );
+        assert_eq!(
+            "DUAL_COMITTED".parse::<ShortChannelState>().unwrap().0,
             ChannelState::DUALOPEND_OPEN_COMMITTED
         );
         assert_eq!(
