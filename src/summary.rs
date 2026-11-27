@@ -391,8 +391,14 @@ async fn process_channels_data(
                 if our_reserve < to_us_msat {
                     full_node_data.node_summary.avail_out += to_us_msat - our_reserve;
                 }
-                if their_reserve < total_msat - to_us_msat {
-                    full_node_data.node_summary.avail_in += total_msat - to_us_msat - their_reserve;
+                let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
+                    anyhow!(
+                        "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
+                        chan.peer_id
+                    )
+                })?;
+                if their_reserve < to_them_msat {
+                    full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
                 }
             }
 
@@ -446,8 +452,8 @@ fn is_chan_filtered(config: &Config, chan: &ListpeerchannelsChannels) -> bool {
     let is_chan_vis_filtered =
         if let Some(excl_vis) = &config.exclude_channel_states.channel_visibility {
             match excl_vis {
-                ChannelVisibility::Private => chan.private.unwrap(),
-                ChannelVisibility::Public => !chan.private.unwrap(),
+                ChannelVisibility::Private => chan.private == Some(true),
+                ChannelVisibility::Public => chan.private == Some(false),
             }
         } else {
             false
@@ -491,6 +497,12 @@ fn chan_to_summary(
         "Channel with {} has no total amount!",
         chan.peer_id
     ))?);
+    let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
+        anyhow!(
+            "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
+            chan.peer_id
+        )
+    })?;
 
     let mut in_base = MISSING_VALUE.to_owned();
     let mut in_ppm = MISSING_VALUE.to_owned();
@@ -508,15 +520,17 @@ fn chan_to_summary(
     }
 
     let graph_sats = if config.columns.contains(&SummaryColumns::GRAPH_SATS) {
-        draw_chans_graph(config, total_msat, to_us_msat, graph_max_chan_side_msat)
+        draw_chans_graph(config, to_us_msat, to_them_msat, graph_max_chan_side_msat)
     } else {
         String::new()
     };
 
+    let private = chan.private.unwrap_or(false);
+
     Ok(Summary {
         graph_sats,
         out_sats: rounded_div_u64(to_us_msat, 1_000),
-        in_sats: rounded_div_u64(total_msat - to_us_msat, 1_000),
+        in_sats: rounded_div_u64(to_them_msat, 1_000),
         total_sats: rounded_div_u64(total_msat, 1_000),
         scid_raw: scid,
         scid: if scidsortdummy == scid {
@@ -524,14 +538,18 @@ fn chan_to_summary(
         } else {
             scid.to_string()
         },
-        min_htlc: rounded_div_u64(chan.minimum_htlc_out_msat.unwrap().msat(), 1_000),
-        max_htlc: rounded_div_u64(chan.maximum_htlc_out_msat.unwrap().msat(), 1_000),
-        flag: make_channel_flags(chan.private.unwrap(), !chan.peer_connected, splicing),
-        private: chan.private.unwrap(),
+        min_htlc: chan
+            .minimum_htlc_out_msat
+            .map(|a| rounded_div_u64(a.msat(), 1_000)),
+        max_htlc: chan
+            .maximum_htlc_out_msat
+            .map(|a| rounded_div_u64(a.msat(), 1_000)),
+        flag: make_channel_flags(private, !chan.peer_connected, splicing),
+        private,
         offline: !chan.peer_connected,
-        base: Amount::msat(&chan.fee_base_msat.unwrap()),
+        base: chan.fee_base_msat.map(|a| Amount::msat(&a)),
         in_base,
-        ppm: chan.fee_proportional_millionths.unwrap(),
+        ppm: chan.fee_proportional_millionths,
         in_ppm,
         alias: if config.utf8 {
             alias
@@ -635,11 +653,11 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         SummaryColumns::OUT_SATS => sort_by_key!(|x: &Summary| x.out_sats),
         SummaryColumns::IN_SATS => sort_by_key!(|x: &Summary| x.in_sats),
         SummaryColumns::TOTAL_SATS => sort_by_key!(|x: &Summary| x.total_sats),
-        SummaryColumns::MIN_HTLC => sort_by_key!(|x: &Summary| x.min_htlc),
-        SummaryColumns::MAX_HTLC => sort_by_key!(|x: &Summary| x.max_htlc),
+        SummaryColumns::MIN_HTLC => sort_by_key!(|x: &Summary| x.min_htlc.unwrap_or(u64::MAX)),
+        SummaryColumns::MAX_HTLC => sort_by_key!(|x: &Summary| x.max_htlc.unwrap_or(u64::MAX)),
         SummaryColumns::FLAG => sort_by_key!(|x: &Summary| x.flag.clone()),
-        SummaryColumns::BASE => sort_by_key!(|x: &Summary| x.base),
-        SummaryColumns::PPM => sort_by_key!(|x: &Summary| x.ppm),
+        SummaryColumns::BASE => sort_by_key!(|x: &Summary| x.base.unwrap_or(u64::MAX)),
+        SummaryColumns::PPM => sort_by_key!(|x: &Summary| x.ppm.unwrap_or(u32::MAX)),
         SummaryColumns::PEER_ID => sort_by_key!(|x: &Summary| x.peer_id),
         SummaryColumns::HTLCS => sort_by_key!(|x: &Summary| x.htlcs),
         SummaryColumns::STATE => sort_by_key!(|x: &Summary| x.state.clone()),

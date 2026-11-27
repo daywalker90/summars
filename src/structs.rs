@@ -388,18 +388,22 @@ pub struct Summary {
     #[serde(skip_serializing)]
     pub scid_raw: ShortChannelId,
     pub scid: String,
-    pub max_htlc: u64,
-    pub min_htlc: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_htlc: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_htlc: Option<u64>,
     #[serde(skip_serializing)]
     pub flag: String,
     #[tabled(skip)]
     pub private: bool,
     #[tabled(skip)]
     pub offline: bool,
-    pub base: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<u64>,
     #[serde(skip_serializing)]
     pub in_base: String,
-    pub ppm: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ppm: Option<u32>,
     #[serde(skip_serializing)]
     pub in_ppm: String,
     pub alias: String,
@@ -445,8 +449,8 @@ impl_table_column!(
     exclude_default = [
         GRAPH_SATS, PERC_US, TOTAL_SATS, MIN_HTLC, IN_BASE, IN_PPM, PING
     ],
-    numerical = [OUT_SATS, IN_SATS, TOTAL_SATS, MIN_HTLC, MAX_HTLC, BASE, PPM],
-    optional_numerical = [IN_BASE, IN_PPM, PING],
+    numerical = [OUT_SATS, IN_SATS, TOTAL_SATS],
+    optional_numerical = [MIN_HTLC, MAX_HTLC, BASE, PPM, IN_BASE, IN_PPM, PING],
 );
 
 #[derive(Debug, Tabled, Serialize)]

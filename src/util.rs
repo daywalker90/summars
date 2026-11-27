@@ -34,16 +34,17 @@ use crate::structs::{
 };
 
 pub fn is_active_state(channel: &ListpeerchannelsChannels) -> bool {
-    #[allow(clippy::match_like_matches_macro)]
-    match channel.state {
-        ChannelState::OPENINGD => true,
-        ChannelState::CHANNELD_AWAITING_LOCKIN => true,
-        ChannelState::CHANNELD_NORMAL => true,
-        ChannelState::DUALOPEND_OPEN_INIT => true,
-        ChannelState::DUALOPEND_AWAITING_LOCKIN => true,
-        ChannelState::CHANNELD_AWAITING_SPLICE => true,
-        _ => false,
-    }
+    matches!(
+        channel.state,
+        ChannelState::OPENINGD
+            | ChannelState::CHANNELD_AWAITING_LOCKIN
+            | ChannelState::CHANNELD_NORMAL
+            | ChannelState::DUALOPEND_OPEN_INIT
+            | ChannelState::DUALOPEND_OPEN_COMMITTED
+            | ChannelState::DUALOPEND_OPEN_COMMIT_READY
+            | ChannelState::DUALOPEND_AWAITING_LOCKIN
+            | ChannelState::CHANNELD_AWAITING_SPLICE
+    )
 }
 
 pub fn make_channel_flags(private: bool, offline: bool, splicing: bool) -> String {
@@ -74,16 +75,16 @@ pub fn make_channel_flags(private: bool, offline: bool, splicing: bool) -> Strin
 #[allow(clippy::cast_precision_loss)]
 pub fn draw_chans_graph(
     config: &Config,
-    total_msat: u64,
     to_us_msat: u64,
+    to_them_msat: u64,
     graph_max_chan_side_msat: u64,
 ) -> String {
     let draw_utf8 = GraphCharset::new_utf8();
     let draw_ascii = GraphCharset::new_ascii();
 
     let our_len = ((to_us_msat as f64 / graph_max_chan_side_msat as f64) * 23.0).round() as usize;
-    let their_len = (((total_msat - to_us_msat) as f64 / graph_max_chan_side_msat as f64) * 23.0)
-        .round() as usize;
+    let their_len =
+        ((to_them_msat as f64 / graph_max_chan_side_msat as f64) * 23.0).round() as usize;
 
     let draw = if config.utf8 { &draw_utf8 } else { &draw_ascii };
 
