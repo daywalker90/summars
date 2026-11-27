@@ -121,16 +121,19 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
 
     let alias_refresh_freq = plugin.state().config.lock().refresh_alias;
 
-    let miss_perc = (miss_count as f64 / peer_count as f64) * 100.0;
-
-    let next_sleep = if miss_perc <= 5.0 {
+    let next_sleep = if peer_count == 0 {
         alias_refresh_freq * 60 * 60
-    } else if miss_perc <= 10.0 {
-        60 * 60
-    } else if miss_perc <= 25.0 {
-        10 * 60
     } else {
-        60
+        let miss_perc = (miss_count as f64 / peer_count as f64) * 100.0;
+        if miss_perc <= 5.0 {
+            alias_refresh_freq * 60 * 60
+        } else if miss_perc <= 10.0 {
+            60 * 60
+        } else if miss_perc <= 25.0 {
+            10 * 60
+        } else {
+            60
+        }
     };
 
     log::info!(
