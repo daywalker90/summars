@@ -369,9 +369,14 @@ async fn main() -> Result<(), anyhow::Error> {
             log::info!("starting uptime task");
             let plugin_clone_avail = plugin.clone();
             tokio::spawn(async move {
-                match tasks::trace_availability(plugin_clone_avail).await {
-                    Ok(()) => (),
-                    Err(e) => log::warn!("Error in trace_availability thread: {e}"),
+                loop {
+                    match tasks::trace_availability(plugin_clone_avail.clone()).await {
+                        Ok(()) => break,
+                        Err(e) => {
+                            log::warn!("Error in trace_availability thread: {e}");
+                            time::sleep(Duration::from_secs(60)).await;
+                        }
+                    }
                 }
             });
 

@@ -163,7 +163,8 @@ pub async fn trace_availability(plugin: Plugin<PluginState>) -> Result<(), Error
 
     let summarsdir = Path::new(&plugin.configuration().lightning_dir).join("summars");
     let availdbfile = summarsdir.join("availdb.json");
-    let availdbfilecontent = fs::read_to_string(availdbfile.clone()).await;
+    let availdbtmp = summarsdir.join("availdb.json.tmp");
+    let availdbfilecontent = fs::read_to_string(&availdbfile).await;
     let mut persistpeers: BTreeMap<PublicKey, PeerAvailability>;
 
     match availdbfilecontent {
@@ -175,33 +176,29 @@ pub async fn trace_availability(plugin: Plugin<PluginState>) -> Result<(), Error
                 availdbfile.to_str().unwrap(),
                 e
             );
-            match fs::create_dir(summarsdir.clone()).await {
-                Ok(()) => (),
-                Err(e) => log::warn!("Warning: Could not create summars folder:{e}"),
-            }
-            File::create(availdbfile.clone()).await?;
+            fs::create_dir_all(&summarsdir).await?;
+            File::create(&availdbfile).await?;
             persistpeers = BTreeMap::new();
         }
     }
-
-    let summary_availability_window: f64;
-    let summary_availability_interval: f64;
-    {
-        let config = plugin.state().config.lock();
-        summary_availability_window = config.availability_window as f64;
-        summary_availability_interval = config.availability_interval as f64;
-    }
-
-    let avail_window = 60.0 * 60.0 * summary_availability_window;
-    let mut editpeer;
 
     {
         *plugin.state().avail.lock() = persistpeers.clone();
     }
 
     loop {
-        time::sleep(Duration::from_secs(summary_availability_interval as u64)).await;
+        let sleep_interval = plugin.state().config.lock().availability_interval;
+        time::sleep(Duration::from_secs(sleep_interval)).await;
         {
+            let (summary_availability_window, summary_availability_interval) = {
+                let config = plugin.state().config.lock();
+                (
+                    config.availability_window as f64,
+                    config.availability_interval as f64,
+                )
+            };
+            let avail_window = 60.0 * 60.0 * summary_availability_window;
+
             let mut channels = rpc
                 .call_typed(&ListpeerchannelsRequest {
                     id: None,
@@ -211,49 +208,88 @@ pub async fn trace_availability(plugin: Plugin<PluginState>) -> Result<(), Error
                 .await?
                 .channels;
             channels.retain(is_active_state);
+
+            let mut active_peers: BTreeMap<PublicKey, bool> = BTreeMap::new();
             for chan in channels {
-                let leadwin = f64::max(
-                    f64::min(
-                        avail_window,
-                        persistpeers
-                            .get(&chan.peer_id)
-                            .unwrap_or(&PeerAvailability {
-                                count: 0,
-                                connected: false,
-                                avail: 0.0,
-                            })
-                            .count as f64
-                            * summary_availability_interval,
-                    ),
+                active_peers
+                    .entry(chan.peer_id)
+                    .and_modify(|connected| *connected |= chan.peer_connected)
+                    .or_insert(chan.peer_connected);
+            }
+
+            for (peer_id, peer_connected) in active_peers {
+                update_peer_availability(
+                    &mut persistpeers,
+                    peer_id,
+                    peer_connected,
+                    avail_window,
                     summary_availability_interval,
                 );
-                let samples = leadwin / summary_availability_interval;
-                let alpha = 1.0 / samples;
-                let beta = 1.0 - alpha;
-                if let Some(data) = persistpeers.get_mut(&chan.peer_id) {
-                    editpeer = data;
-                } else {
-                    persistpeers.insert(
-                        chan.peer_id,
-                        PeerAvailability {
-                            count: 0,
-                            connected: chan.peer_connected,
-                            avail: if chan.peer_connected { 1.0 } else { 0.0 },
-                        },
-                    );
-                    editpeer = persistpeers.get_mut(&chan.peer_id).unwrap();
-                }
-                if chan.peer_connected {
-                    editpeer.connected = true;
-                    editpeer.avail = 1.0 * alpha + editpeer.avail * beta;
-                } else {
-                    editpeer.connected = false;
-                    editpeer.avail = 0.0 * alpha + editpeer.avail * beta;
-                }
-                editpeer.count += 1;
             }
             *plugin.state().avail.lock() = persistpeers.clone();
-            fs::write(availdbfile.clone(), serde_json::to_string(&persistpeers)?).await?;
+            fs::write(&availdbtmp, serde_json::to_string(&persistpeers)?).await?;
+            fs::rename(&availdbtmp, &availdbfile).await?;
         }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn update_peer_availability(
+    persistpeers: &mut BTreeMap<PublicKey, PeerAvailability>,
+    peer_id: PublicKey,
+    peer_connected: bool,
+    avail_window: f64,
+    interval: f64,
+) {
+    let editpeer = persistpeers.entry(peer_id).or_insert(PeerAvailability {
+        count: 0,
+        connected: peer_connected,
+        avail: if peer_connected { 1.0 } else { 0.0 },
+    });
+    let new_count = editpeer.count + 1;
+    let leadwin = f64::max(
+        f64::min(avail_window, new_count as f64 * interval),
+        interval,
+    );
+    let samples = leadwin / interval;
+    let alpha = 1.0 / samples;
+    let beta = 1.0 - alpha;
+
+    editpeer.connected = peer_connected;
+    let sample = if peer_connected { 1.0 } else { 0.0 };
+    editpeer.avail = sample * alpha + editpeer.avail * beta;
+    editpeer.count = new_count;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    #[test]
+    fn test_update_peer_availability_initial_samples() {
+        let mut peers = BTreeMap::new();
+        let peer = PublicKey::from_str(
+            "020000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let window = 72.0 * 3600.0;
+        let interval = 300.0;
+
+        // Tick 1: connected -> 1.0
+        update_peer_availability(&mut peers, peer, true, window, interval);
+        assert_eq!(peers[&peer].count, 1);
+        assert!((peers[&peer].avail - 1.0).abs() < 1e-12);
+
+        // Tick 2: disconnected -> average of [1, 0] = 0.5 (sample #1 must not be overwritten)
+        update_peer_availability(&mut peers, peer, false, window, interval);
+        assert_eq!(peers[&peer].count, 2);
+        assert!((peers[&peer].avail - 0.5).abs() < 1e-12);
+
+        // Tick 3: connected -> average of [1, 0, 1] = 2/3
+        update_peer_availability(&mut peers, peer, true, window, interval);
+        assert_eq!(peers[&peer].count, 3);
+        assert!((peers[&peer].avail - (2.0 / 3.0)).abs() < 1e-12);
     }
 }
