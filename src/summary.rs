@@ -895,12 +895,22 @@ async fn gather_closed_channels_data(
     log::debug!("Listclosedchannels. Total: {}ms", now.elapsed().as_millis());
 
     for channel in closed_channels {
-        let Some(last_connect) = channel.last_stable_connection else {
-            continue;
-        };
-        let total_sats = rounded_div_u64(channel.total_msat.msat(), 1_000);
-        let out_sats = rounded_div_u64(channel.final_to_us_msat.msat(), 1_000);
-        let in_sats = total_sats - out_sats;
+        let total_msat = channel.total_msat.msat();
+        let final_to_us_msat = channel.final_to_us_msat.msat();
+        if total_msat.checked_sub(final_to_us_msat).is_none() {
+            return Err(anyhow!(
+                "Closed channel {} has final_to_us_msat ({final_to_us_msat}) greater than total_msat ({total_msat})",
+                channel.channel_id
+            ));
+        }
+        let total_sats = rounded_div_u64(total_msat, 1_000);
+        let out_sats = rounded_div_u64(final_to_us_msat, 1_000);
+        let in_sats = total_sats.checked_sub(out_sats).ok_or_else(|| {
+            anyhow!(
+                "Closed channel {} has out_sats ({out_sats}) greater than total_sats ({total_sats})",
+                channel.channel_id
+            )
+        })?;
 
         let alias = if let Some(peer_id) = channel.peer_id {
             get_alias(rpc, &plugin, peer_id).await?
@@ -922,7 +932,7 @@ async fn gather_closed_channels_data(
             peer_id: channel.peer_id.map(|p| p.to_string()),
             htlcs_sent: channel.total_htlcs_sent,
             close_cause: channel.close_cause.to_string(),
-            last_connect,
+            last_connect: channel.last_stable_connection,
         });
     }
     log::debug!(
@@ -932,7 +942,7 @@ async fn gather_closed_channels_data(
 
     full_node_data
         .closed_channels
-        .sort_by_key(|cc| cc.last_connect);
+        .sort_by_key(|cc| cc.last_connect.unwrap_or(0));
 
     if full_node_data.closed_channels.len() > config.closed_channels {
         full_node_data
@@ -1023,12 +1033,6 @@ fn format_closed_channels(
             ClosedChannelsColumns::PRIVATE.to_string(),
         ))
         .with(Alignment::center()),
-    );
-    closed_chans_table.with(
-        Modify::new(ByColumnName::new(
-            ClosedChannelsColumns::HTLCS_SENT.to_string(),
-        ))
-        .with(Alignment::right()),
     );
     closed_chans_table.with(
         Modify::new(ByColumnName::new(
