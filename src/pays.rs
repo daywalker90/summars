@@ -138,20 +138,23 @@ async fn process_pay_batches(
         .updated
         .unwrap();
 
-    let first_index = rpc
+    let Some(first_index) = rpc
         .call_typed(&ListpaysRequest {
             bolt11: None,
             payment_hash: None,
             status: Some(ListpaysStatus::COMPLETE),
             index: Some(ListpaysIndex::UPDATED),
-            start: Some(0),
+            start: Some(1),
             limit: Some(1),
         })
         .await?
         .pays
         .first()
         .and_then(|p| p.updated_index)
-        .unwrap_or(0);
+    else {
+        log::debug!("Current pays index: {current_index}, no completed pays found");
+        return Ok(());
+    };
     log::debug!("Current pays index: {current_index}, first index: {first_index}");
 
     let mut loop_count = 0;

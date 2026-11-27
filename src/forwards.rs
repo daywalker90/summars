@@ -141,20 +141,23 @@ async fn process_forward_batches(
         .updated
         .unwrap();
 
-    let first_index = rpc
+    let Some(first_index) = rpc
         .call_typed(&ListforwardsRequest {
             status: Some(ListforwardsStatus::SETTLED),
             in_channel: None,
             out_channel: None,
             index: Some(ListforwardsIndex::UPDATED),
-            start: Some(0),
+            start: Some(1),
             limit: Some(1),
         })
         .await?
         .forwards
         .first()
         .and_then(|f| f.updated_index)
-        .unwrap_or(0);
+    else {
+        log::debug!("Current forward index: {current_index}, no settled forwards found");
+        return Ok(());
+    };
     log::debug!("Current forward index: {current_index}, first index: {first_index}");
 
     let mut loop_count = 0;
