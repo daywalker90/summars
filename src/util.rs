@@ -178,10 +178,7 @@ pub fn timestamp_to_localized_datetime_string(
             datetime.nanosecond(),
         )?,
     };
-    match date_time_formatter.format_same_calendar(&datetime_iso) {
-        Ok(fstr) => Ok(fstr.to_string()),
-        Err(e) => Err(anyhow!("Could not format datetime string :{e}")),
-    }
+    Ok(date_time_formatter.format(&datetime_iso).to_string())
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -455,6 +452,18 @@ fn test_set_bits() {
     assert_eq!(set_bits("1").unwrap(), vec![0]);
     assert_eq!(set_bits("3").unwrap(), vec![0, 1]);
     assert_eq!(set_bits("F").unwrap(), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn test_timestamp_non_gregorian_locales() {
+    use std::str::FromStr;
+
+    for loc in ["en-US", "th-TH", "fa-IR", "ar-SA", "ja-JP-u-ca-japanese"] {
+        let mut config = Config::new();
+        config.locale = icu_locale::Locale::from_str(loc).unwrap();
+        let formatted = timestamp_to_localized_datetime_string(&config, 1_700_000_000).unwrap();
+        assert!(!formatted.is_empty(), "empty output for locale {loc}");
+    }
 }
 
 pub fn make_rpc_path(plugin: &Plugin<PluginState>) -> PathBuf {
