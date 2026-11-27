@@ -949,4 +949,15 @@ mod tests {
             assert_eq!(Opt::from_key(opt.as_key()).unwrap(), opt);
         }
     }
+
+    #[test]
+    fn test_parse_columns_validation() {
+        assert!(SummaryColumns::parse_columns("").is_err());
+        assert!(SummaryColumns::parse_columns(" , ").is_err());
+        assert!(SummaryColumns::parse_columns("IN_SATS,in_sats").is_err());
+        assert_eq!(
+            SummaryColumns::parse_columns("in_sats, OUT_SATS").unwrap(),
+            vec![SummaryColumns::IN_SATS, SummaryColumns::OUT_SATS]
+        );
+    }
 }
