@@ -235,10 +235,16 @@ fn node_data_to_output(
 ) -> Result<serde_json::Value, Error> {
     let addr_str = get_addrstr(getinfo);
 
+    let mut num_utxos: usize = 0;
     let mut utxo_amt: u64 = 0;
     for utxo in &funds.outputs {
         if let ListfundsOutputsStatus::CONFIRMED = utxo.status {
-            utxo_amt += Amount::msat(&utxo.amount_msat);
+            num_utxos = num_utxos
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Confirmed UTXO count overflow"))?;
+            utxo_amt = utxo_amt
+                .checked_add(Amount::msat(&utxo.amount_msat))
+                .ok_or_else(|| anyhow!("Confirmed UTXO amount sum overflow"))?;
         }
     }
 
@@ -259,7 +265,7 @@ fn node_data_to_output(
     if config.json {
         Ok(json!({"info":{
             "address":addr_str,
-            "num_utxos":funds.outputs.len(),
+            "num_utxos":num_utxos,
             "utxo_amount": utxo_amount,
             "num_channels":node_data.node_summary.channel_count,
             "num_connected":node_data.node_summary.num_connected,
@@ -329,7 +335,7 @@ fees_collected={}
 channels_flags=P:private O:offline S:spliceable
 {}",
             addr_str,
-            funds.outputs.len(),
+            num_utxos,
             utxo_amount,
             node_data.node_summary.channel_count,
             node_data.node_summary.num_connected,
