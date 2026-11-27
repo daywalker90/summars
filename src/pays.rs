@@ -243,7 +243,7 @@ async fn build_pays_table(
             pays_acc.oldest_updated = completed_at;
         }
 
-        if completed_at <= pays_acc.cutoff_timestamp {
+        if completed_at < pays_acc.cutoff_timestamp {
             continue;
         }
 

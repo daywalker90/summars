@@ -256,7 +256,7 @@ async fn build_forwards_table(
         if resolved_time <= forwards_acc.oldest_updated {
             forwards_acc.oldest_updated = resolved_time;
         }
-        if resolved_time > forwards_acc.cutoff_timestamp {
+        if resolved_time >= forwards_acc.cutoff_timestamp {
             full_node_data.totals.forwards.count += 1;
 
             let in_alias = get_alias_from_scid(forward.in_channel, chanmap, rpc, plugin).await;
