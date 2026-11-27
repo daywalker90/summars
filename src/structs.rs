@@ -376,6 +376,7 @@ pub trait TableColumn: Copy + Eq + std::hash::Hash + Display + FromStr + 'static
 }
 
 #[derive(Debug, Tabled, Serialize)]
+#[tabled(display(Option, "display::option", MISSING_VALUE))]
 #[tabled(rename_all = "SCREAMING_SNAKE_CASE")]
 pub struct Summary {
     #[serde(skip_serializing)]
@@ -407,7 +408,8 @@ pub struct Summary {
     pub htlcs: usize,
     pub state: String,
     pub perc_us: f64,
-    pub ping: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ping: Option<u64>,
 }
 
 #[derive(
@@ -444,7 +446,7 @@ impl_table_column!(
         GRAPH_SATS, PERC_US, TOTAL_SATS, MIN_HTLC, IN_BASE, IN_PPM, PING
     ],
     numerical = [OUT_SATS, IN_SATS, TOTAL_SATS, MIN_HTLC, MAX_HTLC, BASE, PPM],
-    optional_numerical = [IN_BASE, IN_PPM],
+    optional_numerical = [IN_BASE, IN_PPM, PING],
 );
 
 #[derive(Debug, Tabled, Serialize)]
