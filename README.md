@@ -14,7 +14,7 @@
 </table>
 
 # summars
-A core lightning plugin to show a summary of your channels and optionally recent forwards, payments and/or paid invoices.
+A Core Lightning plugin that shows a summary of your channels. It can also show closed channels, recent forwards, payments, and paid invoices.
 
 * [Installation](#installation)
 * [Building](#building)
