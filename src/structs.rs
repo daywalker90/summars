@@ -398,17 +398,20 @@ pub struct Summary {
     pub private: bool,
     #[tabled(skip)]
     pub offline: bool,
+    #[tabled(skip)]
+    pub splicing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<u64>,
-    #[serde(skip_serializing)]
-    pub in_base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_base: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ppm: Option<u32>,
-    #[serde(skip_serializing)]
-    pub in_ppm: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_ppm: Option<u32>,
     pub alias: String,
     pub peer_id: PublicKey,
-    pub uptime: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime: Option<f64>,
     pub htlcs: usize,
     pub state: String,
     pub perc_us: f64,

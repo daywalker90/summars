@@ -409,10 +409,12 @@ async fn process_channels_data(
                 }
             }
 
-            let avail = match plugin.state().avail.lock().get(&chan.peer_id) {
-                Some(a) => a.avail,
-                None => -1.0,
-            };
+            let avail = plugin
+                .state()
+                .avail
+                .lock()
+                .get(&chan.peer_id)
+                .map(|a| a.avail);
 
             let splicing = match plugin.state().node_features.lock().get(&chan.peer_id) {
                 Some(f) => f.contains(&62u16) || f.contains(&63u16),
@@ -483,7 +485,7 @@ fn chan_to_summary(
     config: &Config,
     chan: &ListpeerchannelsChannels,
     alias: String,
-    avail: f64,
+    avail: Option<f64>,
     graph_max_chan_side_msat: u64,
     splicing: bool,
 ) -> Result<Summary, Error> {
@@ -511,20 +513,16 @@ fn chan_to_summary(
         )
     })?;
 
-    let mut in_base = MISSING_VALUE.to_owned();
-    let mut in_ppm = MISSING_VALUE.to_owned();
-    if config.columns.contains(&SummaryColumns::IN_BASE)
-        || config.columns.contains(&SummaryColumns::IN_PPM)
-        || config.sort_by == SummaryColumns::IN_BASE
-        || config.sort_by == SummaryColumns::IN_PPM
-    {
-        if let Some(upd) = &chan.updates {
-            if let Some(rem) = &upd.remote {
-                in_base = rem.fee_base_msat.msat().to_string();
-                in_ppm = rem.fee_proportional_millionths.to_string();
-            }
-        }
-    }
+    let (in_base, in_ppm) = chan
+        .updates
+        .as_ref()
+        .and_then(|upd| upd.remote.as_ref())
+        .map_or((None, None), |rem| {
+            (
+                Some(rem.fee_base_msat.msat()),
+                Some(rem.fee_proportional_millionths),
+            )
+        });
 
     let graph_sats = if config.columns.contains(&SummaryColumns::GRAPH_SATS) {
         draw_chans_graph(config, to_us_msat, to_them_msat, graph_max_chan_side_msat)
@@ -554,6 +552,7 @@ fn chan_to_summary(
         flag: make_channel_flags(private, !chan.peer_connected, splicing),
         private,
         offline: !chan.peer_connected,
+        splicing,
         base: chan.fee_base_msat.map(|a| Amount::msat(&a)),
         in_base,
         ppm: chan.fee_proportional_millionths,
@@ -564,7 +563,7 @@ fn chan_to_summary(
             alias.replace(|c: char| !c.is_ascii(), "?")
         },
         peer_id: chan.peer_id,
-        uptime: avail * 100.0,
+        uptime: avail.map(|a| a * 100.0),
         htlcs: chan.htlcs.as_ref().map_or(0, Vec::len),
         state: statestr.to_string(),
         perc_us: perc_trunc_u64(to_us_msat, total_msat),
@@ -671,9 +670,9 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         SummaryColumns::PING => sort_by_key!(|x: &Summary| x.ping.unwrap_or(u64::MAX)),
         SummaryColumns::SCID | SummaryColumns::GRAPH_SATS => sort_by_key!(|x: &Summary| x.scid_raw),
         SummaryColumns::IN_BASE => {
-            sort_by_key!(|x: &Summary| x.in_base.parse().unwrap_or(u64::MAX));
+            sort_by_key!(|x: &Summary| x.in_base.unwrap_or(u64::MAX));
         }
-        SummaryColumns::IN_PPM => sort_by_key!(|x: &Summary| x.in_ppm.parse().unwrap_or(u64::MAX)),
+        SummaryColumns::IN_PPM => sort_by_key!(|x: &Summary| x.in_ppm.unwrap_or(u32::MAX)),
         SummaryColumns::ALIAS => sort_by_key!(|x: &Summary| {
             x.alias
                 .chars()
@@ -684,7 +683,8 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         SummaryColumns::UPTIME => table.sort_by(|a, b| {
             let ord = a
                 .uptime
-                .partial_cmp(&b.uptime)
+                .unwrap_or(-100.0)
+                .partial_cmp(&b.uptime.unwrap_or(-100.0))
                 .unwrap_or(std::cmp::Ordering::Equal);
             if config.sort_reverse {
                 ord.reverse()
