@@ -83,7 +83,7 @@ async fn main() -> Result<(), anyhow::Error> {
         &default_columns,
         "Enabled columns in the channel table. Available columns are: \
         `GRAPH_SATS,PERC_US,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,MIN_HTLC,MAX_HTLC,FLAG,BASE,IN_BASE,\
-        PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE`",
+        PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`",
     )
     .dynamic();
 
