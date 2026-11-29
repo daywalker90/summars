@@ -1,11 +1,4 @@
-use std::{
-    cmp::Reverse,
-    collections::HashMap,
-    fmt::Write,
-    str::FromStr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp::Reverse, collections::HashMap, fmt::Write, sync::Arc, time::Duration};
 
 use anyhow::{Error, anyhow};
 use cln_plugin::Plugin;
@@ -29,7 +22,7 @@ use cln_rpc::{
             ListpeersPeers,
         },
     },
-    primitives::{Amount, ChannelState, PublicKey, ShortChannelId},
+    primitives::{Amount, ChannelState, PublicKey},
 };
 use serde_json::{Map, Value, json};
 use tabled::{
@@ -580,12 +573,6 @@ fn chan_to_summary(
 ) -> Result<Summary, Error> {
     let statestr = ShortChannelState(chan.state);
 
-    let scidsortdummy = ShortChannelId::from_str("999999999x9999x99").unwrap();
-    let scid = match chan.short_channel_id {
-        Some(scid) => scid,
-        None => scidsortdummy,
-    };
-
     let to_us_msat = Amount::msat(
         &chan
             .to_us_msat
@@ -626,12 +613,10 @@ fn chan_to_summary(
         out_sats: rounded_div_u64(to_us_msat, 1_000),
         in_sats: rounded_div_u64(to_them_msat, 1_000),
         total_sats: rounded_div_u64(total_msat, 1_000),
-        scid_raw: scid,
-        scid: if scidsortdummy == scid {
-            "PENDING".to_owned()
-        } else {
-            scid.to_string()
-        },
+        scid_raw: chan.short_channel_id,
+        scid: chan
+            .short_channel_id
+            .map_or_else(|| "PENDING".to_owned(), |s| s.to_string()),
         min_htlc: chan
             .minimum_htlc_out_msat
             .map(|a| rounded_div_u64(a.msat(), 1_000)),
@@ -775,7 +760,9 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
         SummaryColumns::HTLCS => sort_by_key!(|x: &Summary| x.htlcs),
         SummaryColumns::STATE => sort_by_key!(|x: &Summary| x.state.clone()),
         SummaryColumns::PING => sort_by_opt_key!(|x: &Summary| x.ping),
-        SummaryColumns::SCID | SummaryColumns::GRAPH_SATS => sort_by_key!(|x: &Summary| x.scid_raw),
+        SummaryColumns::SCID | SummaryColumns::GRAPH_SATS => {
+            sort_by_opt_key!(|x: &Summary| x.scid_raw);
+        }
         SummaryColumns::IN_BASE => sort_by_opt_key!(|x: &Summary| x.in_base),
         SummaryColumns::IN_PPM => sort_by_opt_key!(|x: &Summary| x.in_ppm),
         SummaryColumns::ALIAS => sort_by_key!(|x: &Summary| {
@@ -1149,16 +1136,24 @@ fn format_closed_channels(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use cln_rpc::primitives::ShortChannelId;
+
     use super::*;
 
-    fn dummy_summary(ping: Option<u64>, uptime: Option<f64>) -> Summary {
+    fn dummy_summary(
+        scid_raw: Option<ShortChannelId>,
+        ping: Option<u64>,
+        uptime: Option<f64>,
+    ) -> Summary {
         Summary {
             graph_sats: String::new(),
             out_sats: 0,
             in_sats: 0,
             total_sats: 0,
-            scid_raw: ShortChannelId::from_str("1x1x1").unwrap(),
-            scid: "1x1x1".to_owned(),
+            scid_raw,
+            scid: scid_raw.map_or_else(|| "PENDING".to_owned(), |s| s.to_string()),
             max_htlc: None,
             min_htlc: None,
             flag: "[___]".to_owned(),
@@ -1185,11 +1180,28 @@ mod tests {
     #[test]
     fn test_sort_summary_none_always_last() {
         let mut config = Config::new();
+        let scid1 = ShortChannelId::from_str("100x1x0").unwrap();
+        let scid2 = ShortChannelId::from_str("200x1x0").unwrap();
         let mut rows = vec![
-            dummy_summary(None, None),
-            dummy_summary(Some(50), Some(90.0)),
-            dummy_summary(Some(10), Some(100.0)),
+            dummy_summary(None, None, None),
+            dummy_summary(Some(scid2), Some(50), Some(90.0)),
+            dummy_summary(Some(scid1), Some(10), Some(100.0)),
         ];
+
+        config.sort_by = SummaryColumns::SCID;
+        config.sort_reverse = false;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.scid_raw).collect::<Vec<_>>(),
+            vec![Some(scid1), Some(scid2), None]
+        );
+
+        config.sort_reverse = true;
+        sort_summary(&config, &mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.scid_raw).collect::<Vec<_>>(),
+            vec![Some(scid2), Some(scid1), None]
+        );
 
         config.sort_by = SummaryColumns::PING;
         config.sort_reverse = false;
