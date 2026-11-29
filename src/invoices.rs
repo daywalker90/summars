@@ -43,6 +43,8 @@ use crate::hold::{
     ListRequest,
     list_request::{Constraint, Pagination},
 };
+#[cfg(feature = "hold")]
+use crate::structs::{InvoicesFilterStats, InvoicesTotals};
 use crate::{
     structs::{
         Config,
@@ -70,8 +72,6 @@ struct InvoicesAccumulator {
     oldest_updated: u64,
     cutoff_timestamp: u64,
     invoices_rows: Vec<Invoices>,
-    #[cfg(feature = "hold")]
-    holdinvoices_map: BTreeMap<i64, Invoices>,
 }
 
 pub async fn gather_invoices_data(
@@ -98,30 +98,42 @@ pub async fn gather_invoices_data(
         oldest_updated: now_utc,
         cutoff_timestamp,
         invoices_rows: Vec::new(),
-        #[cfg(feature = "hold")]
-        holdinvoices_map: BTreeMap::new(),
     };
 
+    #[cfg(feature = "hold")]
+    let has_hold = plugin.state().hold_client.lock().is_some();
+
+    #[cfg(feature = "hold")]
+    if has_hold {
+        let ((), hold_res) = tokio::try_join!(
+            process_invoice_batches(now, &mut invoices_acc, config, rpc, full_node_data),
+            process_hold_invoices(&plugin, now, cutoff_timestamp, config),
+        )?;
+        let (hold_map, hold_totals, hold_filter) = hold_res;
+        full_node_data.totals.invoices.count += hold_totals.count;
+        if let Some(amt) = hold_totals.amount_received_msat {
+            accumulate_msat(
+                &mut full_node_data.totals.invoices.amount_received_msat,
+                amt,
+            );
+        }
+        full_node_data.invoices_filter_stats.filter_count += hold_filter.filter_count;
+        full_node_data.invoices_filter_stats.filter_amt_sum_msat += hold_filter.filter_amt_sum_msat;
+        invoices_acc.invoices_rows.extend(hold_map.into_values());
+    } else {
+        process_invoice_batches(now, &mut invoices_acc, config, rpc, full_node_data).await?;
+    }
+
+    #[cfg(not(feature = "hold"))]
     process_invoice_batches(now, &mut invoices_acc, config, rpc, full_node_data).await?;
 
-    #[cfg(feature = "hold")]
-    if plugin.state().hold_client.lock().is_some() {
-        process_hold_invoices(&plugin, now, &mut invoices_acc, config, full_node_data).await?;
-    }
-
-    #[cfg(feature = "hold")]
-    {
-        invoices_acc
-            .invoices_rows
-            .extend(invoices_acc.holdinvoices_map.into_values());
-    }
     full_node_data.invoices = invoices_acc.invoices_rows;
     log::debug!("Chained invoices. Total {}ms", now.elapsed().as_millis());
 
     limit_and_sort_invoices_data(config, full_node_data);
 
     #[cfg(feature = "hold")]
-    if plugin.state().hold_client.lock().is_some() {
+    if has_hold {
         decode_holdinvoice_descriptions(now, full_node_data, config);
     }
 
@@ -271,10 +283,9 @@ fn limit_and_sort_invoices_data(config: &Config, full_node_data: &mut FullNodeDa
 async fn process_hold_invoices(
     plugin: &Plugin<PluginState>,
     now: Instant,
-    invoices_acc: &mut InvoicesAccumulator,
+    cutoff_timestamp: u64,
     config: &Config,
-    full_node_data: &mut FullNodeData,
-) -> Result<(), Error> {
+) -> Result<(BTreeMap<i64, Invoices>, InvoicesTotals, InvoicesFilterStats), Error> {
     let Some(mut hold_client) = plugin.state().hold_client.lock().clone() else {
         return Err(anyhow!("hold client vanished"));
     };
@@ -292,6 +303,9 @@ async fn process_hold_invoices(
     let mut current_index = index_helper.first_index;
     let mut new_first_index = i64::MAX;
     let mut loop_count = 0;
+    let mut holdinvoices_map = BTreeMap::new();
+    let mut totals = InvoicesTotals::default();
+    let mut filter_stats = InvoicesFilterStats::default();
 
     loop {
         loop_count += 1;
@@ -331,7 +345,7 @@ async fn process_hold_invoices(
                 continue;
             };
 
-            if inv_paid_at >= invoices_acc.cutoff_timestamp {
+            if inv_paid_at >= cutoff_timestamp {
                 let msats_received = match sum_paid_hold_htlcs_msat(invoice.id, &invoice.htlcs) {
                     Ok(msats) => msats,
                     Err(e) => {
@@ -339,20 +353,17 @@ async fn process_hold_invoices(
                         continue;
                     }
                 };
-                full_node_data.totals.invoices.count += 1;
+                totals.count += 1;
 
                 if invoice.id < new_first_index {
                     new_first_index = invoice.id;
                 }
-                accumulate_msat(
-                    &mut full_node_data.totals.invoices.amount_received_msat,
-                    msats_received,
-                );
+                accumulate_msat(&mut totals.amount_received_msat, msats_received);
 
                 if let Some(if_amt) = config.invoices_filter_amt_msat {
                     if msats_received <= if_amt {
-                        full_node_data.invoices_filter_stats.filter_count += 1;
-                        full_node_data.invoices_filter_stats.filter_amt_sum_msat += msats_received;
+                        filter_stats.filter_count += 1;
+                        filter_stats.filter_amt_sum_msat += msats_received;
 
                         continue;
                     }
@@ -362,7 +373,7 @@ async fn process_hold_invoices(
                 // limit is applied
                 let description = Some(invoice.invoice);
 
-                invoices_acc.holdinvoices_map.insert(
+                holdinvoices_map.insert(
                     invoice.id,
                     Invoices {
                         paid_at: invoice.settled_at.unwrap(),
@@ -400,7 +411,7 @@ async fn process_hold_invoices(
     );
 
     *plugin.state().hold_pagination_helper.lock() = index_helper;
-    Ok(())
+    Ok((holdinvoices_map, totals, filter_stats))
 }
 
 #[cfg(feature = "hold")]

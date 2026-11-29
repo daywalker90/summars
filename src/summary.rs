@@ -59,10 +59,13 @@ use crate::{
         ClosedChannelsColumns,
         Config,
         ConnectionStatus,
+        Forwards,
         FullNodeData,
         GraphCharset,
+        Invoices,
         MISSING_VALUE,
         NodeSummary,
+        Pays,
         PluginState,
         ShortChannelState,
         Summary,
@@ -168,21 +171,43 @@ async fn build_node_data(
     plugin: Plugin<PluginState>,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    process_channels_data(
+    let mut channel_map = build_channels_map(
         now,
         peer_channels,
         peers,
         config,
-        plugin.clone(),
+        &plugin,
         full_node_data,
         rpc,
     )
     .await?;
+
+    let plugin_pings = plugin.clone();
+    tokio::try_join!(
+        get_pings(plugin_pings, config, &mut channel_map),
+        gather_secondary_tables(now, peer_channels, config, rpc, plugin, full_node_data),
+    )?;
+    log::debug!("Got pings. Total: {}ms", now.elapsed().as_millis());
+
+    let mut channel_vec = channel_map.into_values().collect::<Vec<Summary>>();
+    sort_summary(config, &mut channel_vec);
+    full_node_data.channels = channel_vec;
     log::debug!(
         "End of channels table. Total: {}ms",
         now.elapsed().as_millis()
     );
 
+    Ok(())
+}
+
+async fn gather_secondary_tables(
+    now: Instant,
+    peer_channels: &[ListpeerchannelsChannels],
+    config: &Config,
+    rpc: &mut ClnRpc,
+    plugin: Plugin<PluginState>,
+    full_node_data: &mut FullNodeData,
+) -> Result<(), Error> {
     if config.closed_channels > 0 {
         gather_closed_channels_data(rpc, plugin.clone(), config, now, full_node_data).await?;
         log::debug!(
@@ -223,6 +248,74 @@ async fn build_node_data(
     Ok(())
 }
 
+fn forwards_to_json_value(forwards: Vec<Forwards>) -> Value {
+    let mut arr = Vec::with_capacity(forwards.len());
+    for fw in forwards {
+        let mut map = Map::new();
+        map.insert("received_time".to_owned(), Value::from(fw.received_time));
+        map.insert("resolved_time".to_owned(), Value::from(fw.resolved_time));
+        map.insert("in_alias".to_owned(), Value::String(fw.in_alias));
+        map.insert("out_alias".to_owned(), Value::String(fw.out_alias));
+        map.insert(
+            "in_channel".to_owned(),
+            Value::String(fw.in_channel.to_string()),
+        );
+        map.insert(
+            "out_channel".to_owned(),
+            Value::String(fw.out_channel.to_string()),
+        );
+        map.insert("in_msats".to_owned(), Value::from(fw.in_msats));
+        map.insert("out_msats".to_owned(), Value::from(fw.out_msats));
+        map.insert("fee_msats".to_owned(), Value::from(fw.fee_msats));
+        map.insert("eff_fee_ppm".to_owned(), Value::from(fw.eff_fee_ppm));
+        arr.push(Value::Object(map));
+    }
+    Value::Array(arr)
+}
+
+fn pays_to_json_value(pays: Vec<Pays>) -> Value {
+    let mut arr = Vec::with_capacity(pays.len());
+    for pay in pays {
+        let mut map = Map::new();
+        map.insert("completed_at".to_owned(), Value::from(pay.completed_at));
+        map.insert("payment_hash".to_owned(), Value::String(pay.payment_hash));
+        if let Some(v) = pay.msats_requested {
+            map.insert("msats_requested".to_owned(), Value::from(v));
+        }
+        map.insert("msats_sent".to_owned(), Value::from(pay.msats_sent));
+        if let Some(v) = pay.fee_msats {
+            map.insert("fee_msats".to_owned(), Value::from(v));
+        }
+        if let Some(v) = pay.destination {
+            map.insert("destination".to_owned(), Value::String(v));
+        }
+        if let Some(v) = pay.description {
+            map.insert("description".to_owned(), Value::String(v));
+        }
+        map.insert("preimage".to_owned(), Value::String(pay.preimage));
+        arr.push(Value::Object(map));
+    }
+    Value::Array(arr)
+}
+
+fn invoices_to_json_value(invoices: Vec<Invoices>) -> Value {
+    let mut arr = Vec::with_capacity(invoices.len());
+    for inv in invoices {
+        let mut map = Map::new();
+        map.insert("paid_at".to_owned(), Value::from(inv.paid_at));
+        map.insert("label".to_owned(), Value::String(inv.label));
+        map.insert(
+            "description".to_owned(),
+            inv.description.map_or(Value::Null, Value::String),
+        );
+        map.insert("msats_received".to_owned(), Value::from(inv.msats_received));
+        map.insert("payment_hash".to_owned(), Value::String(inv.payment_hash));
+        map.insert("preimage".to_owned(), Value::String(inv.preimage));
+        arr.push(Value::Object(map));
+    }
+    Value::Array(arr)
+}
+
 fn node_data_to_output(
     now: Instant,
     config: &Config,
@@ -261,23 +354,33 @@ fn node_data_to_output(
     );
 
     if config.json {
-        Ok(json!({"info":{
-            "address":addr_str,
-            "num_utxos":num_utxos,
-            "utxo_amount": utxo_amount,
-            "num_channels":node_data.node_summary.channel_count,
-            "num_connected":node_data.node_summary.num_connected,
-            "num_gossipers":node_data.node_summary.num_gossipers,
-            "avail_out":avail_out,
-            "avail_in":avail_in,
-            "fees_collected":fees_collected,
-        },
-        "channels":node_data.channels,
-        "closed_channels":node_data.closed_channels,
-        "forwards":node_data.forwards,
-        "pays":node_data.pays,
-        "invoices":node_data.invoices,
-        "totals":node_data.totals}))
+        let channels = serde_json::to_value(std::mem::take(&mut node_data.channels))?;
+        let closed_channels = serde_json::to_value(std::mem::take(&mut node_data.closed_channels))?;
+        let forwards = forwards_to_json_value(std::mem::take(&mut node_data.forwards));
+        let pays = pays_to_json_value(std::mem::take(&mut node_data.pays));
+        let invoices = invoices_to_json_value(std::mem::take(&mut node_data.invoices));
+        let totals = serde_json::to_value(node_data.totals)?;
+        let out = json!({
+            "info": {
+                "address": addr_str,
+                "num_utxos": num_utxos,
+                "utxo_amount": utxo_amount,
+                "num_channels": node_data.node_summary.channel_count,
+                "num_connected": node_data.node_summary.num_connected,
+                "num_gossipers": node_data.node_summary.num_gossipers,
+                "avail_out": avail_out,
+                "avail_in": avail_in,
+                "fees_collected": fees_collected,
+            },
+            "channels": channels,
+            "closed_channels": closed_channels,
+            "forwards": forwards,
+            "pays": pays,
+            "invoices": invoices,
+            "totals": totals,
+        });
+        log::debug!("Build json output. Total: {}ms", now.elapsed().as_millis());
+        Ok(out)
     } else {
         let mut sumtable = build_summary_table(config, node_data, &fmts)?;
         log::debug!("Format summary. Total: {}ms", now.elapsed().as_millis());
@@ -346,107 +449,96 @@ fn node_data_to_output(
     }
 }
 
-async fn process_channels_data(
+async fn build_channels_map(
     now: Instant,
     peer_channels: &[ListpeerchannelsChannels],
     peers: &[ListpeersPeers],
     config: &Config,
-    plugin: Plugin<PluginState>,
+    plugin: &Plugin<PluginState>,
     full_node_data: &mut FullNodeData,
     rpc: &mut ClnRpc,
-) -> Result<(), Error> {
+) -> Result<HashMap<usize, Summary>, Error> {
     full_node_data.node_summary = NodeSummary {
         num_gossipers: peers.iter().filter(|s| s.num_channels == 0).count(),
         ..Default::default()
     };
 
     let mut channel_map = HashMap::with_capacity(peer_channels.len());
-    {
-        for (id, chan) in peer_channels.iter().enumerate() {
-            if is_chan_filtered(config, chan) {
-                full_node_data.node_summary.filter_count += 1;
-                continue;
+    for (id, chan) in peer_channels.iter().enumerate() {
+        if is_chan_filtered(config, chan) {
+            full_node_data.node_summary.filter_count += 1;
+            continue;
+        }
+        let alias = get_alias(rpc, plugin, chan.peer_id).await?;
+
+        let to_us_msat = Amount::msat(
+            &chan
+                .to_us_msat
+                .ok_or(anyhow!("Channel with {} has no msats to us!", chan.peer_id))?,
+        );
+        let total_msat = Amount::msat(&chan.total_msat.ok_or(anyhow!(
+            "Channel with {} has no total amount!",
+            chan.peer_id
+        ))?);
+        let our_reserve = Amount::msat(
+            &chan
+                .our_reserve_msat
+                .ok_or(anyhow!("Channel with {} has no our_reserve!", chan.peer_id))?,
+        );
+        let their_reserve = Amount::msat(&chan.their_reserve_msat.ok_or(anyhow!(
+            "Channel with {} has no their_reserve!",
+            chan.peer_id
+        ))?);
+
+        if matches!(
+            chan.state,
+            ChannelState::CHANNELD_NORMAL | ChannelState::CHANNELD_AWAITING_SPLICE
+        ) {
+            if our_reserve < to_us_msat {
+                full_node_data.node_summary.avail_out += to_us_msat - our_reserve;
             }
-            let alias = get_alias(rpc, &plugin, chan.peer_id).await?;
-
-            let to_us_msat = Amount::msat(
-                &chan
-                    .to_us_msat
-                    .ok_or(anyhow!("Channel with {} has no msats to us!", chan.peer_id))?,
-            );
-            let total_msat = Amount::msat(&chan.total_msat.ok_or(anyhow!(
-                "Channel with {} has no total amount!",
-                chan.peer_id
-            ))?);
-            let our_reserve = Amount::msat(
-                &chan
-                    .our_reserve_msat
-                    .ok_or(anyhow!("Channel with {} has no our_reserve!", chan.peer_id))?,
-            );
-            let their_reserve = Amount::msat(&chan.their_reserve_msat.ok_or(anyhow!(
-                "Channel with {} has no their_reserve!",
-                chan.peer_id
-            ))?);
-
-            if matches!(
-                chan.state,
-                ChannelState::CHANNELD_NORMAL | ChannelState::CHANNELD_AWAITING_SPLICE
-            ) {
-                if our_reserve < to_us_msat {
-                    full_node_data.node_summary.avail_out += to_us_msat - our_reserve;
-                }
-                let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
-                    anyhow!(
-                        "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
-                        chan.peer_id
-                    )
-                })?;
-                if their_reserve < to_them_msat {
-                    full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
-                }
+            let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
+                anyhow!(
+                    "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
+                    chan.peer_id
+                )
+            })?;
+            if their_reserve < to_them_msat {
+                full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
             }
+        }
 
-            let avail = plugin
-                .state()
-                .avail
-                .lock()
-                .get(&chan.peer_id)
-                .map(|a| a.avail);
+        let avail = plugin
+            .state()
+            .avail
+            .lock()
+            .get(&chan.peer_id)
+            .map(|a| a.avail);
 
-            let splicing = match plugin.state().node_features.lock().get(&chan.peer_id) {
-                Some(f) => f.contains(&62u16) || f.contains(&63u16),
-                None => false,
-            };
+        let splicing = match plugin.state().node_features.lock().get(&chan.peer_id) {
+            Some(f) => f.contains(&62u16) || f.contains(&63u16),
+            None => false,
+        };
 
-            let summary = chan_to_summary(
-                config,
-                chan,
-                alias,
-                avail,
-                full_node_data.graph_max_chan_side_msat,
-                splicing,
-            )?;
-            channel_map.insert(id, summary);
+        let summary = chan_to_summary(
+            config,
+            chan,
+            alias,
+            avail,
+            full_node_data.graph_max_chan_side_msat,
+            splicing,
+        )?;
+        channel_map.insert(id, summary);
 
-            if is_active_state(chan) {
-                if chan.peer_connected {
-                    full_node_data.node_summary.num_connected += 1;
-                }
-                full_node_data.node_summary.channel_count += 1;
+        if is_active_state(chan) {
+            if chan.peer_connected {
+                full_node_data.node_summary.num_connected += 1;
             }
+            full_node_data.node_summary.channel_count += 1;
         }
     }
     log::debug!("First summary-loop. Total: {}ms", now.elapsed().as_millis());
-
-    get_pings(plugin.clone(), config, &mut channel_map).await?;
-    log::debug!("Got pings. Total: {}ms", now.elapsed().as_millis());
-
-    let mut channel_vec = channel_map.into_values().collect::<Vec<Summary>>();
-    sort_summary(config, &mut channel_vec);
-
-    full_node_data.channels = channel_vec;
-
-    Ok(())
+    Ok(channel_map)
 }
 
 fn is_chan_filtered(config: &Config, chan: &ListpeerchannelsChannels) -> bool {
@@ -1127,6 +1219,87 @@ mod tests {
         assert_eq!(
             rows.iter().map(|r| r.uptime).collect::<Vec<_>>(),
             vec![Some(100.0), Some(90.0), None]
+        );
+    }
+
+    #[test]
+    fn test_owned_json_builders_match_serde() {
+        use crate::structs::DescriptionStatus;
+
+        let fw = Forwards {
+            received_time: 100,
+            resolved_time: 105,
+            in_alias: "alice".to_owned(),
+            out_alias: "bob".to_owned(),
+            in_channel: ShortChannelId::from_str("100x1x0").unwrap(),
+            out_channel: ShortChannelId::from_str("101x2x1").unwrap(),
+            in_msats: 10_005,
+            in_sats: 10,
+            out_msats: 10_000,
+            out_sats: 10,
+            fee_msats: 5,
+            fee_sats: 0,
+            eff_fee_ppm: 500,
+        };
+        let expected_fw = serde_json::to_value(vec![&fw]).unwrap();
+        assert_eq!(forwards_to_json_value(vec![fw]), expected_fw);
+
+        let pay_full = Pays {
+            completed_at: 200,
+            payment_hash: "aa".to_owned(),
+            msats_requested: Some(5000),
+            sats_requested: Some(5),
+            msats_sent: 5010,
+            sats_sent: 5,
+            fee_msats: Some(10),
+            fee_sats: Some(0),
+            destination: Some("bob".to_owned()),
+            description: Some("coffee".to_owned()),
+            preimage: "bb".to_owned(),
+            description_status: DescriptionStatus::Processed,
+        };
+        let pay_sparse = Pays {
+            completed_at: 201,
+            payment_hash: "cc".to_owned(),
+            msats_requested: None,
+            sats_requested: None,
+            msats_sent: 7000,
+            sats_sent: 7,
+            fee_msats: None,
+            fee_sats: None,
+            destination: None,
+            description: None,
+            preimage: String::new(),
+            description_status: DescriptionStatus::Processed,
+        };
+        let expected_pays = serde_json::to_value(vec![&pay_full, &pay_sparse]).unwrap();
+        assert_eq!(
+            pays_to_json_value(vec![pay_full, pay_sparse]),
+            expected_pays
+        );
+
+        let inv_with_desc = Invoices {
+            paid_at: 300,
+            label: "lbl1".to_owned(),
+            description: Some("desc".to_owned()),
+            msats_received: 9000,
+            sats_received: 9,
+            payment_hash: "dd".to_owned(),
+            preimage: "ee".to_owned(),
+        };
+        let inv_no_desc = Invoices {
+            paid_at: 301,
+            label: "lbl2".to_owned(),
+            description: None,
+            msats_received: 8000,
+            sats_received: 8,
+            payment_hash: "ff".to_owned(),
+            preimage: String::new(),
+        };
+        let expected_inv = serde_json::to_value(vec![&inv_with_desc, &inv_no_desc]).unwrap();
+        assert_eq!(
+            invoices_to_json_value(vec![inv_with_desc, inv_no_desc]),
+            expected_inv
         );
     }
 }
