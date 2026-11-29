@@ -384,7 +384,7 @@ pub struct Summary {
     pub in_sats: u64,
     pub total_sats: u64,
     #[serde(skip_serializing)]
-    pub scid_raw: ShortChannelId,
+    pub scid_raw: Option<ShortChannelId>,
     pub scid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_htlc: Option<u64>,
