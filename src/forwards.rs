@@ -21,19 +21,14 @@ use cln_rpc::{
     },
     primitives::{Amount, ShortChannelId},
 };
-use strum::IntoEnumIterator;
 use tabled::{
-    Table,
-    grid::records::{Records, vec_records::Cell},
+    builder::Builder,
+    grid::records::vec_records::Text,
     settings::{
         Alignment,
-        Format,
         Modify,
         Panel,
-        Remove,
-        Width,
-        location::ByColumnName,
-        object::{Object, Rows},
+        object::{Columns, Rows},
     },
 };
 use tokio::time::Instant;
@@ -52,14 +47,14 @@ use crate::{
         TableColumn,
     },
     util::{
+        LocaleFormatters,
         accumulate_msat,
+        apply_cell_width_fast,
+        apply_column_width,
         f64_to_u64_trunc,
         feeppm_effective_from_amts,
         get_alias,
         rounded_div_u64,
-        sort_columns,
-        timestamp_to_localized_datetime_string,
-        u64_to_sat_string,
     },
 };
 
@@ -430,99 +425,77 @@ fn process_forward(
 pub fn format_forwards(
     config: &Config,
     full_node_data: &mut FullNodeData,
-) -> Result<String, Error> {
-    let count = full_node_data.forwards.len();
-    let mut fwtable = Table::new(&full_node_data.forwards);
+    fmts: &mut LocaleFormatters,
+    out: &mut String,
+) -> Result<(), Error> {
+    let forwards = std::mem::take(&mut full_node_data.forwards);
+    let count = forwards.len();
+    let cols = &config.forwards_columns;
+
+    let mut rows = Vec::with_capacity(count + 1);
+    rows.push(cols.iter().map(|c| Text::new(c.to_string())).collect());
+
+    let mut needs_in_alias_width = false;
+    let mut needs_out_alias_width = false;
+
+    for mut fw in forwards {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            let cell = match col {
+                ForwardsColumns::received_time => fmts.format_timestamp_or_error(fw.received_time),
+                ForwardsColumns::resolved_time => fmts.format_timestamp_or_error(fw.resolved_time),
+                ForwardsColumns::in_alias => apply_cell_width_fast(
+                    std::mem::take(&mut fw.in_alias),
+                    config.max_alias_length,
+                    &mut needs_in_alias_width,
+                ),
+                ForwardsColumns::out_alias => apply_cell_width_fast(
+                    std::mem::take(&mut fw.out_alias),
+                    config.max_alias_length,
+                    &mut needs_out_alias_width,
+                ),
+                ForwardsColumns::in_channel => fw.in_channel.to_string(),
+                ForwardsColumns::out_channel => fw.out_channel.to_string(),
+                ForwardsColumns::in_msats => fmts.u64_to_sat_string(fw.in_msats),
+                ForwardsColumns::out_msats => fmts.u64_to_sat_string(fw.out_msats),
+                ForwardsColumns::in_sats => fmts.u64_to_sat_string(fw.in_sats),
+                ForwardsColumns::out_sats => fmts.u64_to_sat_string(fw.out_sats),
+                ForwardsColumns::fee_msats => fmts.u64_to_sat_string(fw.fee_msats),
+                ForwardsColumns::fee_sats => fmts.u64_to_sat_string(fw.fee_sats),
+                ForwardsColumns::eff_fee_ppm => fmts.u64_to_sat_string(u64::from(fw.eff_fee_ppm)),
+            };
+            row.push(Text::new(cell));
+        }
+        rows.push(row);
+    }
+
+    let mut fwtable = Builder::from_vec(rows).build();
     config.flow_style.apply(&mut fwtable);
-    for head in ForwardsColumns::iter() {
-        if !config.forwards_columns.contains(&head) {
-            fwtable.with(Remove::column(ByColumnName::new(head.to_string())));
+
+    for (idx, col) in cols.iter().enumerate() {
+        if ForwardsColumns::NUMERICAL.contains(col) {
+            fwtable.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
+        }
+        match col {
+            ForwardsColumns::in_alias => {
+                apply_column_width(
+                    &mut fwtable,
+                    idx,
+                    config.max_alias_length,
+                    needs_in_alias_width,
+                )?;
+            }
+            ForwardsColumns::out_alias => {
+                apply_column_width(
+                    &mut fwtable,
+                    idx,
+                    config.max_alias_length,
+                    needs_out_alias_width,
+                )?;
+            }
+            _ => {}
         }
     }
-    let headers = fwtable
-        .get_records()
-        .iter_rows()
-        .next()
-        .unwrap()
-        .iter()
-        .map(|s| ForwardsColumns::parse_column(s.text()).unwrap())
-        .collect::<Vec<ForwardsColumns>>();
-    let records = fwtable.get_records_mut();
-    if headers.len() != config.forwards_columns.len() {
-        return Err(anyhow!(
-            "Error formatting forwards! Length difference detected: {} {}",
-            ForwardsColumns::to_list_string(&headers),
-            ForwardsColumns::to_list_string(&config.forwards_columns)
-        ));
-    }
-    sort_columns(records, &headers, &config.forwards_columns);
-
-    for numerical in ForwardsColumns::NUMERICAL {
-        fwtable
-            .with(Modify::new(ByColumnName::new(numerical.to_string())).with(Alignment::right()));
-        fwtable.with(
-            Modify::new(ByColumnName::new(numerical.to_string()).not(Rows::first())).with(
-                Format::content(|s| u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()),
-            ),
-        );
-    }
-
-    if config.max_alias_length < 0 {
-        fwtable.with(
-            Modify::new(
-                ByColumnName::new(ForwardsColumns::in_alias.to_string()).not(Rows::first()),
-            )
-            .with(
-                Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
-        );
-    } else {
-        fwtable.with(
-            Modify::new(
-                ByColumnName::new(ForwardsColumns::in_alias.to_string()).not(Rows::first()),
-            )
-            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
-        );
-    }
-
-    if config.max_alias_length < 0 {
-        fwtable.with(
-            Modify::new(
-                ByColumnName::new(ForwardsColumns::out_alias.to_string()).not(Rows::first()),
-            )
-            .with(
-                Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
-        );
-    } else {
-        fwtable.with(
-            Modify::new(
-                ByColumnName::new(ForwardsColumns::out_alias.to_string()).not(Rows::first()),
-            )
-            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
-        );
-    }
-
-    fwtable.with(
-        Modify::new(
-            ByColumnName::new(ForwardsColumns::received_time.to_string()).not(Rows::first()),
-        )
-        .with(Format::content(|timestamp| {
-            timestamp_to_localized_datetime_string(config, timestamp.parse::<u64>().unwrap())
-                .unwrap_or("ERROR".to_owned())
-        })),
-    );
-    fwtable.with(
-        Modify::new(
-            ByColumnName::new(ForwardsColumns::resolved_time.to_string()).not(Rows::first()),
-        )
-        .with(Format::content(|timestamp| {
-            timestamp_to_localized_datetime_string(config, timestamp.parse::<u64>().unwrap())
-                .unwrap_or("ERROR".to_owned())
-        })),
-    );
 
     fwtable.with(Modify::new(Rows::first()).with(Alignment::center()));
 
@@ -535,11 +508,11 @@ pub fn format_forwards(
             } else {
                 "s"
             },
-            u64_to_sat_string(
-                config,
-                rounded_div_u64(full_node_data.forwards_filter_stats.amt_sum_msat, 1_000)
-            )?,
-            u64_to_sat_string(config, full_node_data.forwards_filter_stats.fee_sum_msat)?,
+            fmts.u64_to_sat_string(rounded_div_u64(
+                full_node_data.forwards_filter_stats.amt_sum_msat,
+                1_000,
+            )),
+            fmts.u64_to_sat_string(full_node_data.forwards_filter_stats.fee_sum_msat),
         );
         fwtable.with(Panel::footer(filter_sum_result));
     }
@@ -548,23 +521,21 @@ pub fn format_forwards(
             "\nTotal of {} forwards in the last {}h: {} in_sats {} out_sats {} fee_sats",
             full_node_data.totals.forwards.count,
             config.forwards,
-            u64_to_sat_string(config, rounded_div_u64(forwards_amount_in_msat, 1000))?,
-            u64_to_sat_string(
-                config,
-                rounded_div_u64(
-                    full_node_data.totals.forwards.amount_out_msat.unwrap(),
-                    1000
-                )
-            )?,
-            u64_to_sat_string(
-                config,
-                rounded_div_u64(full_node_data.totals.forwards.fees_msat.unwrap(), 1000)
-            )?
+            fmts.u64_to_sat_string(rounded_div_u64(forwards_amount_in_msat, 1000)),
+            fmts.u64_to_sat_string(rounded_div_u64(
+                full_node_data.totals.forwards.amount_out_msat.unwrap(),
+                1000,
+            )),
+            fmts.u64_to_sat_string(rounded_div_u64(
+                full_node_data.totals.forwards.fees_msat.unwrap(),
+                1000,
+            )),
         );
         fwtable.with(Panel::footer(forwards_totals));
     }
 
-    let mut result = format!(
+    write!(
+        out,
         "\n\nforwards (last {}h, limit: {}):\n",
         config.forwards,
         if config.forwards_limit > 0 {
@@ -572,8 +543,8 @@ pub fn format_forwards(
         } else {
             "off".to_owned()
         }
-    );
-    writeln!(result, "{fwtable}")?;
+    )?;
+    writeln!(out, "{fwtable}")?;
 
-    Ok(result)
+    Ok(())
 }

@@ -12,7 +12,7 @@ use icu_locale::Locale;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sys_locale::get_locales;
-use tabled::{Table, Tabled, derive::display, settings::Style};
+use tabled::{Table, settings::Style};
 #[cfg(feature = "hold")]
 use tonic::transport::Channel;
 
@@ -376,16 +376,13 @@ pub trait TableColumn: Copy + Eq + std::hash::Hash + Display + FromStr + 'static
     fn to_list_string(columns: &[Self]) -> String;
 }
 
-#[derive(Debug, Tabled, Serialize)]
-#[tabled(display(Option, "display::option", MISSING_VALUE))]
-#[tabled(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Serialize)]
 pub struct Summary {
     #[serde(skip_serializing)]
     pub graph_sats: String,
     pub out_sats: u64,
     pub in_sats: u64,
     pub total_sats: u64,
-    #[tabled(skip)]
     #[serde(skip_serializing)]
     pub scid_raw: ShortChannelId,
     pub scid: String,
@@ -395,11 +392,8 @@ pub struct Summary {
     pub min_htlc: Option<u64>,
     #[serde(skip_serializing)]
     pub flag: String,
-    #[tabled(skip)]
     pub private: bool,
-    #[tabled(skip)]
     pub offline: bool,
-    #[tabled(skip)]
     pub splicing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<u64>,
@@ -457,9 +451,7 @@ impl_table_column!(
     optional_numerical = [MIN_HTLC, MAX_HTLC, BASE, PPM, IN_BASE, IN_PPM, PING],
 );
 
-#[derive(Debug, Tabled, Serialize)]
-#[tabled(display(Option, "display::option", MISSING_VALUE))]
-#[tabled(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Serialize)]
 pub struct ClosedChannels {
     pub out_sats: u64,
     pub in_sats: u64,
@@ -500,7 +492,7 @@ impl_table_column!(
     optional_numerical = [],
 );
 
-#[derive(Debug, Tabled, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Forwards {
     pub received_time: u64,
     pub resolved_time: u64,
@@ -571,8 +563,7 @@ pub struct ForwardsFilterStats {
     pub count: u64,
 }
 
-#[derive(Debug, Tabled, Serialize)]
-#[tabled(display(Option, "display::option", MISSING_VALUE))]
+#[derive(Debug, Serialize)]
 pub struct Pays {
     pub completed_at: u64,
     pub payment_hash: String,
@@ -593,7 +584,6 @@ pub struct Pays {
     pub description: Option<String>,
     pub preimage: String,
     #[serde(skip_serializing)]
-    #[tabled(skip)]
     pub description_status: DescriptionStatus,
 }
 
@@ -637,8 +627,7 @@ impl_table_column!(
     optional_numerical = [sats_requested, msats_requested, fee_sats, fee_msats],
 );
 
-#[derive(Debug, Tabled, Serialize)]
-#[tabled(display(Option, "display::option", MISSING_VALUE))]
+#[derive(Debug, Serialize)]
 pub struct Invoices {
     pub paid_at: u64,
     pub label: String,

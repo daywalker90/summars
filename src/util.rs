@@ -14,19 +14,17 @@ use cln_rpc::{
 use fixed_decimal::{FixedInteger, Sign, UnsignedDecimal};
 use icu_datetime::{DateTimeFormatter, fieldsets};
 use icu_decimal::{DecimalFormatter, options::DecimalFormatterOptions};
-use tabled::grid::records::{
-    Resizable,
-    vec_records::{Text, VecRecords},
+use icu_locale::Locale;
+use tabled::{
+    Table,
+    settings::{
+        Modify,
+        Width,
+        object::{Columns, Object, Rows},
+    },
 };
 
-use crate::structs::{
-    Config,
-    GraphCharset,
-    NO_ALIAS_SET,
-    NODE_GOSSIP_MISS,
-    PluginState,
-    TableColumn,
-};
+use crate::structs::{Config, GraphCharset, NO_ALIAS_SET, NODE_GOSSIP_MISS, PluginState};
 
 pub fn is_active_state(channel: &ListpeerchannelsChannels) -> bool {
     matches!(
@@ -109,72 +107,85 @@ pub fn draw_chans_graph(
     format!("{left}{mid}{right}")
 }
 
-pub fn u64_to_btc_string(config: &Config, amount_msat: u64) -> Result<String, Error> {
-    let fixed_decimal_formatter = match DecimalFormatter::try_new(
-        config.locale.clone().into(),
-        DecimalFormatterOptions::default(),
-    ) {
-        Ok(fmt) => fmt,
-        Err(e) => {
-            return Err(anyhow!(
-                "Could not create DecimalFormatter: locale invalid? {e}"
-            ));
-        }
-    };
-    let mut fixed_decimal = UnsignedDecimal::from(amount_msat);
-    fixed_decimal = fixed_decimal.multiplied_pow10(-11);
-    fixed_decimal = fixed_decimal.trunced(-8);
-    fixed_decimal = fixed_decimal.padded_end(-8);
-    Ok(format!(
-        "{}",
-        fixed_decimal_formatter.format(&fixed_decimal::Signed::new(Sign::None, fixed_decimal))
-    ))
+pub struct LocaleFormatters {
+    locale: Locale,
+    decimal: DecimalFormatter,
+    datetime: Option<DateTimeFormatter<fieldsets::YMDT>>,
+    last_ts: Option<(u64, String)>,
 }
 
-pub fn u64_to_sat_string(config: &Config, amount_sat: u64) -> Result<String, Error> {
-    let fixed_decimal_formatter = match DecimalFormatter::try_new(
-        config.locale.clone().into(),
-        DecimalFormatterOptions::default(),
-    ) {
-        Ok(fmt) => fmt,
-        Err(e) => {
-            return Err(anyhow!(
-                "Could not create DecimalFormatter: locale invalid? {e}"
-            ));
-        }
-    };
-    let fixed_decimal = FixedInteger::from(amount_sat);
-    Ok(format!(
-        "{}",
-        fixed_decimal_formatter.format(&fixed_decimal.into())
-    ))
-}
+impl LocaleFormatters {
+    pub fn new(locale: &Locale) -> Result<Self, Error> {
+        let decimal =
+            DecimalFormatter::try_new(locale.clone().into(), DecimalFormatterOptions::default())
+                .map_err(|e| anyhow!("Could not create DecimalFormatter: locale invalid? {e}"))?;
+        Ok(Self {
+            locale: locale.clone(),
+            decimal,
+            datetime: None,
+            last_ts: None,
+        })
+    }
 
-pub fn timestamp_to_localized_datetime_string(
-    config: &Config,
-    timestamp: u64,
-) -> Result<String, Error> {
-    let d = UNIX_EPOCH + Duration::from_secs(timestamp);
-    let datetime = chrono::DateTime::<Local>::from(d);
-    let date_time_formatter =
-        match DateTimeFormatter::try_new(config.locale.clone().into(), fieldsets::YMDT::short()) {
-            Ok(d) => d,
-            Err(e) => return Err(anyhow!("Could not create DateTimeFormatter: {e}")),
+    pub fn u64_to_btc_string(&self, amount_msat: u64) -> String {
+        let mut fixed_decimal = UnsignedDecimal::from(amount_msat);
+        fixed_decimal = fixed_decimal.multiplied_pow10(-11);
+        fixed_decimal = fixed_decimal.trunced(-8);
+        fixed_decimal = fixed_decimal.padded_end(-8);
+        self.decimal
+            .format(&fixed_decimal::Signed::new(Sign::None, fixed_decimal))
+            .to_string()
+    }
+
+    pub fn u64_to_sat_string(&self, amount_sat: u64) -> String {
+        let fixed_decimal = FixedInteger::from(amount_sat);
+        self.decimal.format(&fixed_decimal.into()).to_string()
+    }
+
+    pub fn timestamp_to_localized_datetime_string(
+        &mut self,
+        timestamp: u64,
+    ) -> Result<String, Error> {
+        if let Some((cached_ts, ref cached_str)) = self.last_ts {
+            if cached_ts == timestamp {
+                return Ok(cached_str.clone());
+            }
+        }
+        let formatter = match self.datetime {
+            Some(ref fmt) => fmt,
+            None => {
+                let fmt = DateTimeFormatter::try_new(
+                    self.locale.clone().into(),
+                    fieldsets::YMDT::short(),
+                )
+                .map_err(|e| anyhow!("Could not create DateTimeFormatter: {e}"))?;
+                self.datetime.insert(fmt)
+            }
         };
-    let datetime_iso = icu_time::DateTime {
-        date: icu_calendar::Date::try_new_gregorian(
-            datetime.year(),
-            u8::try_from(datetime.month())?,
-            u8::try_from(datetime.day())?,
-        )?,
-        time: icu_time::Time::try_new(
-            u8::try_from(datetime.hour())?,
-            u8::try_from(datetime.minute())?,
-            u8::try_from(datetime.second())?,
-            datetime.nanosecond(),
-        )?,
-    };
-    Ok(date_time_formatter.format(&datetime_iso).to_string())
+        let d = UNIX_EPOCH + Duration::from_secs(timestamp);
+        let datetime = chrono::DateTime::<Local>::from(d);
+        let datetime_iso = icu_time::DateTime {
+            date: icu_calendar::Date::try_new_gregorian(
+                datetime.year(),
+                u8::try_from(datetime.month())?,
+                u8::try_from(datetime.day())?,
+            )?,
+            time: icu_time::Time::try_new(
+                u8::try_from(datetime.hour())?,
+                u8::try_from(datetime.minute())?,
+                u8::try_from(datetime.second())?,
+                datetime.nanosecond(),
+            )?,
+        };
+        let formatted = formatter.format(&datetime_iso).to_string();
+        self.last_ts = Some((timestamp, formatted.clone()));
+        Ok(formatted)
+    }
+
+    pub fn format_timestamp_or_error(&mut self, timestamp: u64) -> String {
+        self.timestamp_to_localized_datetime_string(timestamp)
+            .unwrap_or_else(|_| "ERROR".to_owned())
+    }
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -188,29 +199,59 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     String::from_utf8(out).unwrap()
 }
 
-pub fn sort_columns<C: TableColumn>(
-    records: &mut VecRecords<Text<String>>,
-    headers: &[C],
-    config_columns: &[C],
-) {
-    let mut target_index_map = Vec::new();
+#[inline]
+pub fn is_printable_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
 
-    for head in headers {
-        for (j, prehead) in config_columns.iter().enumerate() {
-            if head == prehead {
-                target_index_map.push(j);
-                break;
+#[inline]
+pub fn apply_cell_width_fast(mut s: String, max_len: i64, needs_tabled_width: &mut bool) -> String {
+    if max_len < 0 {
+        let abs_len = usize::try_from(max_len.unsigned_abs()).unwrap_or(usize::MAX);
+        if s.len() > abs_len || !is_printable_ascii(&s) {
+            *needs_tabled_width = true;
+        }
+        return s;
+    }
+    let max_len = usize::try_from(max_len).unwrap_or(usize::MAX);
+    if is_printable_ascii(&s) {
+        if s.len() > max_len {
+            const SUFFIX: &str = "[..]";
+            if max_len >= SUFFIX.len() {
+                s.truncate(max_len - SUFFIX.len());
+                s.push_str(SUFFIX);
+            } else {
+                s.clear();
+                s.push_str(&SUFFIX[..max_len]);
             }
         }
+    } else if s.len() > max_len || s.contains('\t') {
+        *needs_tabled_width = true;
     }
+    s
+}
 
-    for i in 0..target_index_map.len() {
-        while target_index_map[i] != i {
-            let target_index = target_index_map[i];
-            target_index_map.swap(i, target_index);
-            records.swap_column(i, target_index);
-        }
+pub fn apply_column_width(
+    table: &mut Table,
+    col_idx: usize,
+    max_len: i64,
+    needs_tabled_width: bool,
+) -> Result<(), Error> {
+    if !needs_tabled_width {
+        return Ok(());
     }
+    if max_len < 0 {
+        table.with(
+            Modify::new(Columns::one(col_idx).not(Rows::first()))
+                .with(Width::wrap(usize::try_from(max_len.unsigned_abs())?).keep_words(true)),
+        );
+    } else {
+        table.with(
+            Modify::new(Columns::one(col_idx).not(Rows::first()))
+                .with(Width::truncate(usize::try_from(max_len)?).suffix("[..]")),
+        );
+    }
+    Ok(())
 }
 
 pub async fn get_alias(
@@ -286,8 +327,13 @@ pub fn feeppm_effective_from_amts(amount_msat_start: u64, amount_msat_end: u64) 
         as u32
 }
 
-pub fn replace_escaping_chars(s: &str) -> String {
-    let mut result = String::new();
+pub fn replace_escaping_chars_owned(s: String) -> String {
+    if s.bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    {
+        return s;
+    }
+    let mut result = String::with_capacity(s.len());
 
     for c in s.chars() {
         let replacement = match c {
@@ -447,10 +493,51 @@ fn test_timestamp_non_gregorian_locales() {
     use std::str::FromStr;
 
     for loc in ["en-US", "th-TH", "fa-IR", "ar-SA", "ja-JP-u-ca-japanese"] {
-        let mut config = Config::new();
-        config.locale = icu_locale::Locale::from_str(loc).unwrap();
-        let formatted = timestamp_to_localized_datetime_string(&config, 1_700_000_000).unwrap();
+        let locale = icu_locale::Locale::from_str(loc).unwrap();
+        let mut fmts = LocaleFormatters::new(&locale).unwrap();
+        let formatted = fmts
+            .timestamp_to_localized_datetime_string(1_700_000_000)
+            .unwrap();
         assert!(!formatted.is_empty(), "empty output for locale {loc}");
+        // Verify 1-entry cache returns identical result
+        let cached = fmts
+            .timestamp_to_localized_datetime_string(1_700_000_000)
+            .unwrap();
+        assert_eq!(formatted, cached);
+    }
+}
+
+#[test]
+fn test_apply_cell_width_matches_tabled() {
+    use tabled::{builder::Builder, grid::records::vec_records::Text, settings::Style};
+
+    for max_len in [0_i64, 1, 2, 3, 4, 5, 8, 20] {
+        for input in ["", "a", "abcd", "abcde", "hello world 1234567890"] {
+            let mut needs_tabled = false;
+            let fast = apply_cell_width_fast(input.to_owned(), max_len, &mut needs_tabled);
+            assert!(!needs_tabled);
+
+            let mut t_fast =
+                Builder::from_vec(vec![vec![Text::new("H".to_owned())], vec![Text::new(fast)]])
+                    .build();
+            t_fast.with(Style::empty());
+
+            let mut t_ref = Builder::from_vec(vec![
+                vec![Text::new("H".to_owned())],
+                vec![Text::new(input.to_owned())],
+            ])
+            .build();
+            t_ref.with(Style::empty());
+            t_ref.with(
+                Modify::new(Columns::one(0).not(Rows::first()))
+                    .with(Width::truncate(usize::try_from(max_len).unwrap()).suffix("[..]")),
+            );
+            assert_eq!(
+                t_fast.to_string(),
+                t_ref.to_string(),
+                "mismatch for max_len={max_len} input={input:?}"
+            );
+        }
     }
 }
 
