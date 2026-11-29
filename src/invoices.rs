@@ -4,7 +4,9 @@ use std::fmt::Write;
 #[cfg(feature = "hold")]
 use std::str::FromStr;
 
-use anyhow::{Error, anyhow};
+use anyhow::Error;
+#[cfg(feature = "hold")]
+use anyhow::anyhow;
 use chrono::Utc;
 use cln_plugin::Plugin;
 use cln_rpc::{
@@ -23,19 +25,14 @@ use cln_rpc::{
 };
 #[cfg(feature = "hold")]
 use lightning_invoice::Bolt11Invoice;
-use strum::IntoEnumIterator;
 use tabled::{
-    Table,
-    grid::records::{Records, vec_records::Cell},
+    builder::Builder,
+    grid::records::vec_records::Text,
     settings::{
         Alignment,
-        Format,
         Modify,
         Panel,
-        Remove,
-        Width,
-        location::ByColumnName,
-        object::{Object, Rows},
+        object::{Columns, Rows},
     },
 };
 use tokio::time::Instant;
@@ -53,18 +50,19 @@ use crate::{
         FullNodeData,
         Invoices,
         InvoicesColumns,
+        MISSING_VALUE,
         PAGE_SIZE,
         PluginState,
         TableColumn,
     },
     util::{
+        LocaleFormatters,
         accumulate_msat,
+        apply_cell_width_fast,
+        apply_column_width,
         hex_encode,
-        replace_escaping_chars,
+        replace_escaping_chars_owned,
         rounded_div_u64,
-        sort_columns,
-        timestamp_to_localized_datetime_string,
-        u64_to_sat_string,
     },
 };
 
@@ -584,86 +582,74 @@ fn build_invoices_table(
 pub fn format_invoices(
     config: &Config,
     full_node_data: &mut FullNodeData,
-) -> Result<String, Error> {
-    let count = full_node_data.invoices.len();
-    let mut invoicestable = Table::new(&full_node_data.invoices);
+    fmts: &mut LocaleFormatters,
+    out: &mut String,
+) -> Result<(), Error> {
+    let invoices = std::mem::take(&mut full_node_data.invoices);
+    let count = invoices.len();
+    let cols = &config.invoices_columns;
+
+    let mut rows = Vec::with_capacity(count + 1);
+    rows.push(cols.iter().map(|c| Text::new(c.to_string())).collect());
+
+    let mut needs_label_width = false;
+    let mut needs_desc_width = false;
+
+    for mut inv in invoices {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            let cell = match col {
+                InvoicesColumns::paid_at => fmts.format_timestamp_or_error(inv.paid_at),
+                InvoicesColumns::label => apply_cell_width_fast(
+                    std::mem::take(&mut inv.label),
+                    config.max_label_length,
+                    &mut needs_label_width,
+                ),
+                InvoicesColumns::description => {
+                    let escaped = replace_escaping_chars_owned(
+                        inv.description
+                            .take()
+                            .unwrap_or_else(|| MISSING_VALUE.to_owned()),
+                    );
+                    apply_cell_width_fast(escaped, config.max_desc_length, &mut needs_desc_width)
+                }
+                InvoicesColumns::msats_received => fmts.u64_to_sat_string(inv.msats_received),
+                InvoicesColumns::sats_received => fmts.u64_to_sat_string(inv.sats_received),
+                InvoicesColumns::payment_hash => std::mem::take(&mut inv.payment_hash),
+                InvoicesColumns::preimage => std::mem::take(&mut inv.preimage),
+            };
+            row.push(Text::new(cell));
+        }
+        rows.push(row);
+    }
+
+    let mut invoicestable = Builder::from_vec(rows).build();
     config.flow_style.apply(&mut invoicestable);
-    for head in InvoicesColumns::iter() {
-        if !config.invoices_columns.contains(&head) {
-            invoicestable.with(Remove::column(ByColumnName::new(head.to_string())));
+
+    for (idx, col) in cols.iter().enumerate() {
+        if InvoicesColumns::NUMERICAL.contains(col) {
+            invoicestable.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
+        }
+        match col {
+            InvoicesColumns::label => {
+                apply_column_width(
+                    &mut invoicestable,
+                    idx,
+                    config.max_label_length,
+                    needs_label_width,
+                )?;
+            }
+            InvoicesColumns::description => {
+                apply_column_width(
+                    &mut invoicestable,
+                    idx,
+                    config.max_desc_length,
+                    needs_desc_width,
+                )?;
+            }
+            _ => {}
         }
     }
-    let headers = invoicestable
-        .get_records()
-        .iter_rows()
-        .next()
-        .unwrap()
-        .iter()
-        .map(|s| InvoicesColumns::parse_column(s.text()).unwrap())
-        .collect::<Vec<InvoicesColumns>>();
-    let records = invoicestable.get_records_mut();
-    if headers.len() != config.invoices_columns.len() {
-        return Err(anyhow!(
-            "Error formatting invoices! Length difference detected: {} {}",
-            InvoicesColumns::to_list_string(&headers),
-            InvoicesColumns::to_list_string(&config.invoices_columns)
-        ));
-    }
-    sort_columns(records, &headers, &config.invoices_columns);
-
-    for numerical in InvoicesColumns::NUMERICAL {
-        invoicestable
-            .with(Modify::new(ByColumnName::new(numerical.to_string())).with(Alignment::right()));
-        invoicestable.with(
-            Modify::new(ByColumnName::new(numerical.to_string()).not(Rows::first())).with(
-                Format::content(|s| u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()),
-            ),
-        );
-    }
-
-    if config.max_desc_length < 0 {
-        invoicestable.with(
-            Modify::new(
-                ByColumnName::new(InvoicesColumns::description.to_string()).not(Rows::first()),
-            )
-            .with(Format::content(replace_escaping_chars))
-            .with(
-                Width::wrap(usize::try_from(config.max_desc_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
-        );
-    } else {
-        invoicestable.with(
-            Modify::new(
-                ByColumnName::new(InvoicesColumns::description.to_string()).not(Rows::first()),
-            )
-            .with(Format::content(replace_escaping_chars))
-            .with(Width::truncate(usize::try_from(config.max_desc_length)?).suffix("[..]")),
-        );
-    }
-
-    if config.max_label_length < 0 {
-        invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string()).not(Rows::first()))
-                .with(
-                    Width::wrap(usize::try_from(config.max_label_length.unsigned_abs())?)
-                        .keep_words(true),
-                ),
-        );
-    } else {
-        invoicestable.with(
-            Modify::new(ByColumnName::new(InvoicesColumns::label.to_string()).not(Rows::first()))
-                .with(Width::truncate(usize::try_from(config.max_label_length)?).suffix("[..]")),
-        );
-    }
-
-    invoicestable.with(
-        Modify::new(ByColumnName::new(InvoicesColumns::paid_at.to_string()).not(Rows::first()))
-            .with(Format::content(|timestamp| {
-                timestamp_to_localized_datetime_string(config, timestamp.parse::<u64>().unwrap())
-                    .unwrap_or("ERROR".to_owned())
-            })),
-    );
 
     invoicestable.with(Modify::new(Rows::first()).with(Alignment::center()));
 
@@ -676,13 +662,10 @@ pub fn format_invoices(
             } else {
                 "s"
             },
-            u64_to_sat_string(
-                config,
-                rounded_div_u64(
-                    full_node_data.invoices_filter_stats.filter_amt_sum_msat,
-                    1_000
-                )
-            )?
+            fmts.u64_to_sat_string(rounded_div_u64(
+                full_node_data.invoices_filter_stats.filter_amt_sum_msat,
+                1_000,
+            )),
         );
         invoicestable.with(Panel::footer(filter_sum_result));
     }
@@ -692,12 +675,13 @@ pub fn format_invoices(
             "\nTotal of {} invoices in the last {}h: {} sats_received",
             full_node_data.totals.invoices.count,
             config.invoices,
-            u64_to_sat_string(config, rounded_div_u64(inv_total, 1000))?,
+            fmts.u64_to_sat_string(rounded_div_u64(inv_total, 1000)),
         );
         invoicestable.with(Panel::footer(invoices_total));
     }
 
-    let mut result = format!(
+    write!(
+        out,
         "\n\ninvoices (last {}h, limit: {}):\n",
         config.invoices,
         if config.invoices_limit > 0 {
@@ -705,8 +689,8 @@ pub fn format_invoices(
         } else {
             "off".to_owned()
         }
-    );
-    writeln!(result, "{invoicestable}")?;
+    )?;
+    writeln!(out, "{invoicestable}")?;
 
-    Ok(result)
+    Ok(())
 }

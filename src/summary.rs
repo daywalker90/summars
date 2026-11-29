@@ -31,20 +31,16 @@ use cln_rpc::{
     },
     primitives::{Amount, ChannelState, PublicKey, ShortChannelId},
 };
-use serde_json::json;
-use strum::IntoEnumIterator;
+use serde_json::{Map, Value, json};
 use tabled::{
     Table,
-    grid::records::{Records, vec_records::Cell},
+    builder::Builder,
+    grid::records::vec_records::Text,
     settings::{
         Alignment,
-        Format,
         Modify,
         Panel,
-        Remove,
-        Width,
-        location::{ByColumnName, Locator},
-        object::{Object, Rows},
+        object::{Columns, Rows},
     },
 };
 use tokio::{
@@ -74,6 +70,9 @@ use crate::{
         TableColumn,
     },
     util::{
+        LocaleFormatters,
+        apply_cell_width_fast,
+        apply_column_width,
         draw_chans_graph,
         format_host_port,
         get_alias,
@@ -82,10 +81,6 @@ use crate::{
         make_rpc_path,
         perc_trunc_u64,
         rounded_div_u64,
-        sort_columns,
-        timestamp_to_localized_datetime_string,
-        u64_to_btc_string,
-        u64_to_sat_string,
     },
 };
 
@@ -250,18 +245,19 @@ fn node_data_to_output(
         }
     }
 
-    let utxo_amount = format!("{} BTC", u64_to_btc_string(config, utxo_amt)?);
+    let mut fmts = LocaleFormatters::new(&config.locale)?;
+    let utxo_amount = format!("{} BTC", fmts.u64_to_btc_string(utxo_amt));
     let avail_out = format!(
         "{} BTC",
-        u64_to_btc_string(config, node_data.node_summary.avail_out)?
+        fmts.u64_to_btc_string(node_data.node_summary.avail_out)
     );
     let avail_in = format!(
         "{} BTC",
-        u64_to_btc_string(config, node_data.node_summary.avail_in)?
+        fmts.u64_to_btc_string(node_data.node_summary.avail_in)
     );
     let fees_collected = format!(
         "{} BTC",
-        u64_to_btc_string(config, Amount::msat(&getinfo.fees_collected_msat))?
+        fmts.u64_to_btc_string(Amount::msat(&getinfo.fees_collected_msat))
     );
 
     if config.json {
@@ -283,9 +279,7 @@ fn node_data_to_output(
         "invoices":node_data.invoices,
         "totals":node_data.totals}))
     } else {
-        let mut sumtable = Table::new(&node_data.channels);
-        format_summary(config, &mut sumtable)?;
-        draw_graph_sats_name(config, &mut sumtable, node_data.graph_max_chan_side_msat)?;
+        let mut sumtable = build_summary_table(config, node_data, &fmts)?;
         log::debug!("Format summary. Total: {}ms", now.elapsed().as_millis());
 
         if node_data.node_summary.filter_count > 0 {
@@ -301,41 +295,17 @@ fn node_data_to_output(
             sumtable.with(Modify::new(Rows::last()).with(Alignment::left()));
         }
 
-        let mut result = sumtable.to_string();
-        writeln!(result)?;
-
-        if config.closed_channels > 0 {
-            write!(result, "{}", format_closed_channels(config, node_data)?)?;
-            log::debug!(
-                "Format closed channels. Total: {}ms",
-                now.elapsed().as_millis()
-            );
-        }
-        if config.forwards > 0 {
-            write!(result, "{}", format_forwards(config, node_data)?)?;
-            log::debug!("Format forwards. Total: {}ms", now.elapsed().as_millis());
-        }
-        if config.pays > 0 {
-            write!(result, "{}", format_pays(config, node_data)?)?;
-            log::debug!("Format pays. Total: {}ms", now.elapsed().as_millis());
-        }
-        if config.invoices > 0 {
-            write!(result, "{}", format_invoices(config, node_data)?)?;
-            log::debug!("Format invoices. Total: {}ms", now.elapsed().as_millis());
-        }
-
-        Ok(json!({"format-hint":"simple","result":format!(
-            "address={}
-num_utxos={}
-utxo_amount={}
-num_channels={}
-num_connected={}
-num_gossipers={}
-avail_out={}
-avail_in={}
-fees_collected={}
-channels_flags=P:private O:offline S:spliceable
-{}",
+        let mut result = format!(
+            "address={}\n\
+             num_utxos={}\n\
+             utxo_amount={}\n\
+             num_channels={}\n\
+             num_connected={}\n\
+             num_gossipers={}\n\
+             avail_out={}\n\
+             avail_in={}\n\
+             fees_collected={}\n\
+             channels_flags=P:private O:offline S:spliceable\n",
             addr_str,
             num_utxos,
             utxo_amount,
@@ -345,8 +315,34 @@ channels_flags=P:private O:offline S:spliceable
             avail_out,
             avail_in,
             fees_collected,
-            result,
-        )}))
+        );
+        writeln!(result, "{sumtable}")?;
+        drop(sumtable);
+
+        if config.closed_channels > 0 {
+            format_closed_channels(config, node_data, &mut fmts, &mut result)?;
+            log::debug!(
+                "Format closed channels. Total: {}ms",
+                now.elapsed().as_millis()
+            );
+        }
+        if config.forwards > 0 {
+            format_forwards(config, node_data, &mut fmts, &mut result)?;
+            log::debug!("Format forwards. Total: {}ms", now.elapsed().as_millis());
+        }
+        if config.pays > 0 {
+            format_pays(config, node_data, &mut fmts, &mut result)?;
+            log::debug!("Format pays. Total: {}ms", now.elapsed().as_millis());
+        }
+        if config.invoices > 0 {
+            format_invoices(config, node_data, &mut fmts, &mut result)?;
+            log::debug!("Format invoices. Total: {}ms", now.elapsed().as_millis());
+        }
+
+        let mut out = Map::with_capacity(2);
+        out.insert("format-hint".to_owned(), Value::String("simple".to_owned()));
+        out.insert("result".to_owned(), Value::String(result));
+        Ok(Value::Object(out))
     }
 }
 
@@ -725,103 +721,128 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn format_summary(config: &Config, sumtable: &mut Table) -> Result<(), Error> {
-    config.style.apply(sumtable);
-    for head in SummaryColumns::iter() {
-        if !config.columns.contains(&head) {
-            sumtable.with(Remove::column(ByColumnName::new(head.to_string())));
+fn build_summary_table(
+    config: &Config,
+    node_data: &mut FullNodeData,
+    fmts: &LocaleFormatters,
+) -> Result<Table, Error> {
+    let channels = std::mem::take(&mut node_data.channels);
+    let cols = &config.columns;
+
+    let mut rows = Vec::with_capacity(channels.len() + 1);
+    let headers: Vec<Text<String>> = cols
+        .iter()
+        .map(|col| {
+            let text = if *col == SummaryColumns::GRAPH_SATS {
+                let draw_utf8 = GraphCharset::new_utf8();
+                let draw_ascii = GraphCharset::new_ascii();
+                let draw = if config.utf8 { &draw_utf8 } else { &draw_ascii };
+                let btc_str = fmts.u64_to_btc_string(node_data.graph_max_chan_side_msat);
+                format!(
+                    "{}{:<12} OUT GRAPH_SATS IN {:>14}{}",
+                    draw.left, btc_str, btc_str, draw.right
+                )
+            } else {
+                col.to_string()
+            };
+            Text::new(text)
+        })
+        .collect();
+    rows.push(headers);
+
+    let mut needs_alias_width = false;
+
+    for mut ch in channels {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            let cell = match col {
+                SummaryColumns::GRAPH_SATS => std::mem::take(&mut ch.graph_sats),
+                SummaryColumns::OUT_SATS => fmts.u64_to_sat_string(ch.out_sats),
+                SummaryColumns::IN_SATS => fmts.u64_to_sat_string(ch.in_sats),
+                SummaryColumns::TOTAL_SATS => fmts.u64_to_sat_string(ch.total_sats),
+                SummaryColumns::SCID => std::mem::take(&mut ch.scid),
+                SummaryColumns::MAX_HTLC => ch
+                    .max_htlc
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::MIN_HTLC => ch
+                    .min_htlc
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::FLAG => std::mem::take(&mut ch.flag),
+                SummaryColumns::BASE => ch
+                    .base
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::IN_BASE => ch
+                    .in_base
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::PPM => ch.ppm.map_or_else(
+                    || MISSING_VALUE.to_owned(),
+                    |v| fmts.u64_to_sat_string(u64::from(v)),
+                ),
+                SummaryColumns::IN_PPM => ch.in_ppm.map_or_else(
+                    || MISSING_VALUE.to_owned(),
+                    |v| fmts.u64_to_sat_string(u64::from(v)),
+                ),
+                SummaryColumns::ALIAS => apply_cell_width_fast(
+                    std::mem::take(&mut ch.alias),
+                    config.max_alias_length,
+                    &mut needs_alias_width,
+                ),
+                SummaryColumns::PEER_ID => ch.peer_id.to_string(),
+                SummaryColumns::UPTIME => ch.uptime.map_or_else(
+                    || MISSING_VALUE.to_owned(),
+                    |av| {
+                        if av < 0.0 {
+                            MISSING_VALUE.to_owned()
+                        } else {
+                            format!("{}%", av.round())
+                        }
+                    },
+                ),
+                SummaryColumns::HTLCS => ch.htlcs.to_string(),
+                SummaryColumns::STATE => std::mem::take(&mut ch.state),
+                SummaryColumns::PERC_US => {
+                    if ch.perc_us < 0.0 {
+                        MISSING_VALUE.to_owned()
+                    } else {
+                        format!("{:.1}%", ch.perc_us)
+                    }
+                }
+                SummaryColumns::PING => ch
+                    .ping
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+            };
+            row.push(Text::new(cell));
+        }
+        rows.push(row);
+    }
+
+    let mut sumtable = Builder::from_vec(rows).build();
+    config.style.apply(&mut sumtable);
+
+    for (idx, col) in cols.iter().enumerate() {
+        if SummaryColumns::NUMERICAL.contains(col)
+            || SummaryColumns::OPTIONAL_NUMERICAL.contains(col)
+            || matches!(
+                col,
+                SummaryColumns::HTLCS | SummaryColumns::UPTIME | SummaryColumns::PERC_US
+            )
+        {
+            sumtable.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
+        } else if matches!(col, SummaryColumns::FLAG | SummaryColumns::STATE) {
+            sumtable.with(Modify::new(Columns::one(idx)).with(Alignment::center()));
+        }
+        if *col == SummaryColumns::ALIAS {
+            apply_column_width(
+                &mut sumtable,
+                idx,
+                config.max_alias_length,
+                needs_alias_width,
+            )?;
         }
     }
 
-    let headers = sumtable
-        .get_records()
-        .iter_rows()
-        .next()
-        .unwrap()
-        .iter()
-        .map(|s| SummaryColumns::parse_column(s.text()).unwrap())
-        .collect::<Vec<SummaryColumns>>();
-    let records = sumtable.get_records_mut();
-    if headers.len() != config.columns.len() {
-        return Err(anyhow!(
-            "Error formatting channels! Length difference detected: {} {}",
-            SummaryColumns::to_list_string(&headers),
-            SummaryColumns::to_list_string(&config.columns)
-        ));
-    }
-    sort_columns(records, &headers, &config.columns);
-
-    for numerical in SummaryColumns::NUMERICAL {
-        sumtable
-            .with(Modify::new(ByColumnName::new(numerical.to_string())).with(Alignment::right()));
-        sumtable.with(
-            Modify::new(ByColumnName::new(numerical.to_string()).not(Rows::first())).with(
-                Format::content(|s| u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()),
-            ),
-        );
-    }
-
-    for opt_num in SummaryColumns::OPTIONAL_NUMERICAL {
-        sumtable.with(Modify::new(ByColumnName::new(opt_num.to_string())).with(Alignment::right()));
-        sumtable.with(
-            Modify::new(ByColumnName::new(opt_num.to_string()).not(Rows::first())).with(
-                Format::content(|s| {
-                    if let Ok(b) = s.parse::<u64>() {
-                        u64_to_sat_string(config, b).unwrap()
-                    } else {
-                        s.to_owned()
-                    }
-                }),
-            ),
-        );
-    }
-
-    if config.max_alias_length < 0 {
-        sumtable.with(
-            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string()).not(Rows::first()))
-                .with(
-                    Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                        .keep_words(true),
-                ),
-        );
-    } else {
-        sumtable.with(
-            Modify::new(ByColumnName::new(SummaryColumns::ALIAS.to_string()).not(Rows::first()))
-                .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
-        );
-    }
-
-    sumtable.with(
-        Modify::new(ByColumnName::new(SummaryColumns::FLAG.to_string())).with(Alignment::center()),
-    );
-    sumtable.with(
-        Modify::new(ByColumnName::new(SummaryColumns::HTLCS.to_string())).with(Alignment::right()),
-    );
-    sumtable.with(
-        Modify::new(ByColumnName::new(SummaryColumns::STATE.to_string())).with(Alignment::center()),
-    );
-
-    for percent_col in [SummaryColumns::UPTIME, SummaryColumns::PERC_US] {
-        sumtable
-            .with(Modify::new(ByColumnName::new(percent_col.to_string())).with(Alignment::right()));
-        sumtable.with(
-            Modify::new(ByColumnName::new(percent_col.to_string()).not(Rows::first())).with(
-                Format::content(|s| {
-                    let av = s.parse::<f64>().unwrap_or(-1.0);
-                    if av < 0.0 {
-                        MISSING_VALUE.to_owned()
-                    } else if percent_col == SummaryColumns::UPTIME {
-                        format!("{}%", av.round())
-                    } else {
-                        format!("{av:.1}%")
-                    }
-                }),
-            ),
-        );
-    }
-
     sumtable.with(Modify::new(Rows::first()).with(Alignment::center()));
-    Ok(())
+    Ok(sumtable)
 }
 
 fn get_addrstr(getinfo: &GetinfoResponse) -> String {
@@ -875,27 +896,6 @@ fn get_addrstr(getinfo: &GetinfoResponse) -> String {
             None => "No addresses found!".to_owned(),
         },
     }
-}
-
-fn draw_graph_sats_name(
-    config: &Config,
-    sumtable: &mut Table,
-    graph_max_chan_side_msat: u64,
-) -> Result<(), Error> {
-    let draw_utf8 = GraphCharset::new_utf8();
-    let draw_ascii = GraphCharset::new_ascii();
-    let draw = if config.utf8 { &draw_utf8 } else { &draw_ascii };
-    let btc_str = u64_to_btc_string(config, graph_max_chan_side_msat)?;
-    sumtable.with(
-        Modify::new(
-            ByColumnName::new("GRAPH_SATS").intersect(Locator::by(|n| n.contains("GRAPH_SATS"))),
-        )
-        .with(format!(
-            "{}{:<12} OUT GRAPH_SATS IN {:>14}{}",
-            draw.left, btc_str, btc_str, draw.right
-        )),
-    );
-    Ok(())
 }
 
 async fn gather_closed_channels_data(
@@ -973,113 +973,86 @@ async fn gather_closed_channels_data(
 fn format_closed_channels(
     config: &Config,
     full_node_data: &mut FullNodeData,
-) -> Result<String, Error> {
-    let mut closed_chans_table = Table::new(&full_node_data.closed_channels);
+    fmts: &mut LocaleFormatters,
+    out: &mut String,
+) -> Result<(), Error> {
+    let closed_channels = std::mem::take(&mut full_node_data.closed_channels);
+    let count = closed_channels.len();
+    let cols = &config.closed_channels_columns;
+
+    let mut rows = Vec::with_capacity(count + 1);
+    rows.push(cols.iter().map(|c| Text::new(c.to_string())).collect());
+
+    let mut needs_alias_width = false;
+
+    for mut cc in closed_channels {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            let cell = match col {
+                ClosedChannelsColumns::LAST_CONNECT => cc.last_connect.map_or_else(
+                    || MISSING_VALUE.to_owned(),
+                    |ts| fmts.format_timestamp_or_error(ts),
+                ),
+                ClosedChannelsColumns::OUT_SATS => fmts.u64_to_sat_string(cc.out_sats),
+                ClosedChannelsColumns::IN_SATS => fmts.u64_to_sat_string(cc.in_sats),
+                ClosedChannelsColumns::TOTAL_SATS => fmts.u64_to_sat_string(cc.total_sats),
+                ClosedChannelsColumns::SCID => {
+                    cc.scid.take().unwrap_or_else(|| MISSING_VALUE.to_owned())
+                }
+                ClosedChannelsColumns::PRIVATE => {
+                    if cc.private { "true" } else { "false" }.to_owned()
+                }
+                ClosedChannelsColumns::ALIAS => apply_cell_width_fast(
+                    std::mem::take(&mut cc.alias),
+                    config.max_alias_length,
+                    &mut needs_alias_width,
+                ),
+                ClosedChannelsColumns::PEER_ID => cc
+                    .peer_id
+                    .take()
+                    .unwrap_or_else(|| MISSING_VALUE.to_owned()),
+                ClosedChannelsColumns::HTLCS_SENT => fmts.u64_to_sat_string(cc.htlcs_sent),
+                ClosedChannelsColumns::CLOSE_CAUSE => std::mem::take(&mut cc.close_cause),
+            };
+            row.push(Text::new(cell));
+        }
+        rows.push(row);
+    }
+
+    let mut closed_chans_table = Builder::from_vec(rows).build();
     config.style.apply(&mut closed_chans_table);
-    for head in ClosedChannelsColumns::iter() {
-        if !config.closed_channels_columns.contains(&head) {
-            closed_chans_table.with(Remove::column(ByColumnName::new(head.to_string())));
+
+    for (idx, col) in cols.iter().enumerate() {
+        if ClosedChannelsColumns::NUMERICAL.contains(col)
+            || ClosedChannelsColumns::OPTIONAL_NUMERICAL.contains(col)
+        {
+            closed_chans_table.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
+        } else if matches!(
+            col,
+            ClosedChannelsColumns::PRIVATE | ClosedChannelsColumns::CLOSE_CAUSE
+        ) {
+            closed_chans_table.with(Modify::new(Columns::one(idx)).with(Alignment::center()));
+        }
+        if *col == ClosedChannelsColumns::ALIAS {
+            apply_column_width(
+                &mut closed_chans_table,
+                idx,
+                config.max_alias_length,
+                needs_alias_width,
+            )?;
         }
     }
 
-    let headers = closed_chans_table
-        .get_records()
-        .iter_rows()
-        .next()
-        .unwrap()
-        .iter()
-        .map(|s| ClosedChannelsColumns::parse_column(s.text()).unwrap())
-        .collect::<Vec<ClosedChannelsColumns>>();
-    let records = closed_chans_table.get_records_mut();
-    if headers.len() != config.closed_channels_columns.len() {
-        return Err(anyhow!(
-            "Error formatting closed channels! Length difference detected: {} {}",
-            ClosedChannelsColumns::to_list_string(&headers),
-            ClosedChannelsColumns::to_list_string(&config.closed_channels_columns)
-        ));
-    }
-    sort_columns(records, &headers, &config.closed_channels_columns);
-
-    for numerical in ClosedChannelsColumns::NUMERICAL {
-        closed_chans_table
-            .with(Modify::new(ByColumnName::new(numerical.to_string())).with(Alignment::right()));
-        closed_chans_table.with(
-            Modify::new(ByColumnName::new(numerical.to_string()).not(Rows::first())).with(
-                Format::content(|s| u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()),
-            ),
-        );
-    }
-
-    for opt_num in ClosedChannelsColumns::OPTIONAL_NUMERICAL {
-        closed_chans_table
-            .with(Modify::new(ByColumnName::new(opt_num.to_string())).with(Alignment::right()));
-        closed_chans_table.with(
-            Modify::new(ByColumnName::new(opt_num.to_string()).not(Rows::first())).with(
-                Format::content(|s| {
-                    if let Ok(b) = s.parse::<u64>() {
-                        u64_to_sat_string(config, b).unwrap()
-                    } else {
-                        s.to_owned()
-                    }
-                }),
-            ),
-        );
-    }
-
-    if config.max_alias_length < 0 {
-        closed_chans_table.with(
-            Modify::new(
-                ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string()).not(Rows::first()),
-            )
-            .with(
-                Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                    .keep_words(true),
-            ),
-        );
-    } else {
-        closed_chans_table.with(
-            Modify::new(
-                ByColumnName::new(ClosedChannelsColumns::ALIAS.to_string()).not(Rows::first()),
-            )
-            .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
-        );
-    }
-
-    closed_chans_table.with(
-        Modify::new(ByColumnName::new(
-            ClosedChannelsColumns::PRIVATE.to_string(),
-        ))
-        .with(Alignment::center()),
-    );
-    closed_chans_table.with(
-        Modify::new(ByColumnName::new(
-            ClosedChannelsColumns::CLOSE_CAUSE.to_string(),
-        ))
-        .with(Alignment::center()),
-    );
-    closed_chans_table.with(
-        Modify::new(
-            ByColumnName::new(ClosedChannelsColumns::LAST_CONNECT.to_string()).not(Rows::first()),
-        )
-        .with(Format::content(|timestamp| {
-            if let Ok(ts) = timestamp.parse::<u64>() {
-                timestamp_to_localized_datetime_string(config, ts).unwrap_or("ERROR".to_owned())
-            } else {
-                timestamp.to_owned()
-            }
-        })),
-    );
-
     closed_chans_table.with(Modify::new(Rows::first()).with(Alignment::center()));
 
-    let mut result = format!(
-        "\n\nclosed channels (last {}/{}):\n",
-        full_node_data.closed_channels.len(),
+    write!(
+        out,
+        "\n\nclosed channels (last {count}/{}):\n",
         config.closed_channels
-    );
-    writeln!(result, "{closed_chans_table}")?;
+    )?;
+    writeln!(out, "{closed_chans_table}")?;
 
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]

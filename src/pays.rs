@@ -24,19 +24,14 @@ use cln_rpc::{
     primitives::{Amount, PublicKey},
 };
 use lightning_invoice::Bolt11Invoice;
-use strum::IntoEnumIterator;
 use tabled::{
-    Table,
-    grid::records::{Records, vec_records::Cell},
+    builder::Builder,
+    grid::records::vec_records::Text,
     settings::{
         Alignment,
-        Format,
         Modify,
         Panel,
-        Remove,
-        Width,
-        location::ByColumnName,
-        object::{Object, Rows},
+        object::{Columns, Rows},
     },
 };
 use tokio::time::Instant;
@@ -57,14 +52,14 @@ use crate::{
         TableColumn,
     },
     util::{
+        LocaleFormatters,
         accumulate_msat,
+        apply_cell_width_fast,
+        apply_column_width,
         get_alias,
         hex_encode,
-        replace_escaping_chars,
+        replace_escaping_chars_owned,
         rounded_div_u64,
-        sort_columns,
-        timestamp_to_localized_datetime_string,
-        u64_to_sat_string,
     },
 };
 
@@ -552,97 +547,91 @@ async fn extract_pay_descriptions(
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result<String, Error> {
-    let count = full_node_data.pays.len();
-    let mut paystable = Table::new(&full_node_data.pays);
+pub fn format_pays(
+    config: &Config,
+    full_node_data: &mut FullNodeData,
+    fmts: &mut LocaleFormatters,
+    out: &mut String,
+) -> Result<(), Error> {
+    let pays = std::mem::take(&mut full_node_data.pays);
+    let count = pays.len();
+    let cols = &config.pays_columns;
+
+    let mut rows = Vec::with_capacity(count + 1);
+    rows.push(cols.iter().map(|c| Text::new(c.to_string())).collect());
+
+    let mut needs_dest_width = false;
+    let mut needs_desc_width = false;
+
+    for mut pay in pays {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            let cell = match col {
+                PaysColumns::completed_at => fmts.format_timestamp_or_error(pay.completed_at),
+                PaysColumns::payment_hash => std::mem::take(&mut pay.payment_hash),
+                PaysColumns::msats_requested => pay
+                    .msats_requested
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                PaysColumns::sats_requested => pay
+                    .sats_requested
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                PaysColumns::msats_sent => fmts.u64_to_sat_string(pay.msats_sent),
+                PaysColumns::sats_sent => fmts.u64_to_sat_string(pay.sats_sent),
+                PaysColumns::fee_msats => pay
+                    .fee_msats
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                PaysColumns::fee_sats => pay
+                    .fee_sats
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                PaysColumns::destination => apply_cell_width_fast(
+                    pay.destination
+                        .take()
+                        .unwrap_or_else(|| MISSING_VALUE.to_owned()),
+                    config.max_alias_length,
+                    &mut needs_dest_width,
+                ),
+                PaysColumns::description => {
+                    let escaped = replace_escaping_chars_owned(
+                        pay.description
+                            .take()
+                            .unwrap_or_else(|| MISSING_VALUE.to_owned()),
+                    );
+                    apply_cell_width_fast(escaped, config.max_desc_length, &mut needs_desc_width)
+                }
+                PaysColumns::preimage => std::mem::take(&mut pay.preimage),
+            };
+            row.push(Text::new(cell));
+        }
+        rows.push(row);
+    }
+
+    let mut paystable = Builder::from_vec(rows).build();
     config.flow_style.apply(&mut paystable);
-    for head in PaysColumns::iter() {
-        if !config.pays_columns.contains(&head) {
-            paystable.with(Remove::column(ByColumnName::new(head.to_string())));
+
+    for (idx, col) in cols.iter().enumerate() {
+        if PaysColumns::NUMERICAL.contains(col) || PaysColumns::OPTIONAL_NUMERICAL.contains(col) {
+            paystable.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
+        }
+        match col {
+            PaysColumns::destination => {
+                apply_column_width(
+                    &mut paystable,
+                    idx,
+                    config.max_alias_length,
+                    needs_dest_width,
+                )?;
+            }
+            PaysColumns::description => {
+                apply_column_width(
+                    &mut paystable,
+                    idx,
+                    config.max_desc_length,
+                    needs_desc_width,
+                )?;
+            }
+            _ => {}
         }
     }
-    let headers = paystable
-        .get_records()
-        .iter_rows()
-        .next()
-        .unwrap()
-        .iter()
-        .map(|s| PaysColumns::parse_column(s.text()).unwrap())
-        .collect::<Vec<PaysColumns>>();
-    let records = paystable.get_records_mut();
-    if headers.len() != config.pays_columns.len() {
-        return Err(anyhow!(
-            "Error formatting pays! Length difference detected: {} {}",
-            PaysColumns::to_list_string(&headers),
-            PaysColumns::to_list_string(&config.pays_columns)
-        ));
-    }
-    sort_columns(records, &headers, &config.pays_columns);
-
-    for numerical in PaysColumns::NUMERICAL {
-        paystable
-            .with(Modify::new(ByColumnName::new(numerical.to_string())).with(Alignment::right()));
-        paystable.with(
-            Modify::new(ByColumnName::new(numerical.to_string()).not(Rows::first())).with(
-                Format::content(|s| u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()),
-            ),
-        );
-    }
-
-    for opt_num in PaysColumns::OPTIONAL_NUMERICAL {
-        paystable
-            .with(Modify::new(ByColumnName::new(opt_num.to_string())).with(Alignment::right()));
-        paystable.with(
-            Modify::new(ByColumnName::new(opt_num.to_string()).not(Rows::first())).with(
-                Format::content(|s| {
-                    if s.eq_ignore_ascii_case(MISSING_VALUE) {
-                        s.to_owned()
-                    } else {
-                        u64_to_sat_string(config, s.parse::<u64>().unwrap()).unwrap()
-                    }
-                }),
-            ),
-        );
-    }
-
-    if config.max_alias_length < 0 {
-        paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::destination.to_string()).not(Rows::first()))
-                .with(
-                    Width::wrap(usize::try_from(config.max_alias_length.unsigned_abs())?)
-                        .keep_words(true),
-                ),
-        );
-    } else {
-        paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::destination.to_string()).not(Rows::first()))
-                .with(Width::truncate(usize::try_from(config.max_alias_length)?).suffix("[..]")),
-        );
-    }
-    if config.max_desc_length < 0 {
-        paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::description.to_string()).not(Rows::first()))
-                .with(Format::content(replace_escaping_chars))
-                .with(
-                    Width::wrap(usize::try_from(config.max_desc_length.unsigned_abs())?)
-                        .keep_words(true),
-                ),
-        );
-    } else {
-        paystable.with(
-            Modify::new(ByColumnName::new(PaysColumns::description.to_string()).not(Rows::first()))
-                .with(Format::content(replace_escaping_chars))
-                .with(Width::truncate(usize::try_from(config.max_desc_length)?).suffix("[..]")),
-        );
-    }
-
-    paystable.with(
-        Modify::new(ByColumnName::new(PaysColumns::completed_at.to_string()).not(Rows::first()))
-            .with(Format::content(|timestamp| {
-                timestamp_to_localized_datetime_string(config, timestamp.parse::<u64>().unwrap())
-                    .unwrap_or("ERROR".to_owned())
-            })),
-    );
 
     paystable.with(Modify::new(Rows::first()).with(Alignment::center()));
 
@@ -655,13 +644,13 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
             full_node_data.totals.pays.count,
             config.pays,
             if let Some(amt) = full_node_data.totals.pays.amount_msat {
-                u64_to_sat_string(config, rounded_div_u64(amt, 1_000))?
+                fmts.u64_to_sat_string(rounded_div_u64(amt, 1_000))
             } else {
                 MISSING_VALUE.to_owned()
             },
-            u64_to_sat_string(config, rounded_div_u64(pays_amount_sent_msat, 1_000))?,
+            fmts.u64_to_sat_string(rounded_div_u64(pays_amount_sent_msat, 1_000)),
             if let Some(fee) = full_node_data.totals.pays.fees_msat {
-                u64_to_sat_string(config, rounded_div_u64(fee, 1000))?
+                fmts.u64_to_sat_string(rounded_div_u64(fee, 1000))
             } else {
                 MISSING_VALUE.to_owned()
             },
@@ -675,13 +664,13 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
             full_node_data.totals.pays.self_count,
             config.pays,
             if let Some(amt) = full_node_data.totals.pays.self_amount_msat {
-                u64_to_sat_string(config, rounded_div_u64(amt, 1_000))?
+                fmts.u64_to_sat_string(rounded_div_u64(amt, 1_000))
             } else {
                 MISSING_VALUE.to_owned()
             },
-            u64_to_sat_string(config, rounded_div_u64(pays_self_amount_sent_msat, 1_000))?,
+            fmts.u64_to_sat_string(rounded_div_u64(pays_self_amount_sent_msat, 1_000)),
             if let Some(fee) = full_node_data.totals.pays.self_fees_msat {
-                u64_to_sat_string(config, rounded_div_u64(fee, 1000))?
+                fmts.u64_to_sat_string(rounded_div_u64(fee, 1000))
             } else {
                 MISSING_VALUE.to_owned()
             },
@@ -692,7 +681,8 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
         paystable.with(Panel::footer(pays_totals));
     }
 
-    let mut result = format!(
+    write!(
+        out,
         "\n\npays (last {}h, limit: {}):\n",
         config.pays,
         if config.pays_limit > 0 {
@@ -700,8 +690,8 @@ pub fn format_pays(config: &Config, full_node_data: &mut FullNodeData) -> Result
         } else {
             "off".to_owned()
         }
-    );
-    writeln!(result, "{paystable}")?;
+    )?;
+    writeln!(out, "{paystable}")?;
 
-    Ok(result)
+    Ok(())
 }
