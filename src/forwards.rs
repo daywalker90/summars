@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, VecDeque},
     fmt::Write,
 };
 
@@ -41,9 +41,12 @@ use tokio::time::Instant;
 use crate::{
     structs::{
         Config,
+        FETCH_PAGE_SIZE,
         Forwards,
         ForwardsColumns,
         FullNodeData,
+        NO_ALIAS_SET,
+        NODE_GOSSIP_MISS,
         PAGE_SIZE,
         PluginState,
         TableColumn,
@@ -52,20 +55,13 @@ use crate::{
         accumulate_msat,
         f64_to_u64_trunc,
         feeppm_effective_from_amts,
-        get_alias_from_scid,
+        get_alias,
         rounded_div_u64,
         sort_columns,
         timestamp_to_localized_datetime_string,
         u64_to_sat_string,
     },
 };
-
-struct ForwardsAccumulator {
-    oldest_updated: u64,
-    cutoff_timestamp: u64,
-    forwards_map: BTreeMap<u64, Forwards>,
-    filtered_set: HashSet<u64>,
-}
 
 pub async fn gather_forwards_data(
     rpc: &mut ClnRpc,
@@ -88,50 +84,7 @@ pub async fn gather_forwards_data(
         )
     })?;
 
-    let chanmap: BTreeMap<ShortChannelId, ListpeerchannelsChannels> = peer_channels
-        .iter()
-        .filter_map(|s| s.short_channel_id.map(|id| (id, s.clone())))
-        .collect();
-
-    let oldest_updated = now_utc;
-
-    let forwards_map: BTreeMap<u64, Forwards> = BTreeMap::new();
-
-    let filtered_set: HashSet<u64> = HashSet::new();
-
-    let mut forwards_acc = ForwardsAccumulator {
-        oldest_updated,
-        cutoff_timestamp,
-        forwards_map,
-        filtered_set,
-    };
-
-    process_forward_batches(
-        &plugin,
-        now,
-        &mut forwards_acc,
-        config,
-        rpc,
-        &chanmap,
-        full_node_data,
-    )
-    .await?;
-
-    limit_and_sort_forwards_data(forwards_acc, config, full_node_data);
-
-    Ok(())
-}
-
-async fn process_forward_batches(
-    plugin: &Plugin<PluginState>,
-    now: Instant,
-    forwards_acc: &mut ForwardsAccumulator,
-    config: &Config,
-    rpc: &mut ClnRpc,
-    chanmap: &BTreeMap<ShortChannelId, ListpeerchannelsChannels>,
-    full_node_data: &mut FullNodeData,
-) -> Result<(), Error> {
-    let mut current_index = rpc
+    let max_index = rpc
         .call_typed(&WaitRequest {
             indexname: WaitIndexname::UPDATED,
             subsystem: WaitSubsystem::FORWARDS,
@@ -139,191 +92,338 @@ async fn process_forward_batches(
         })
         .await?
         .updated
-        .unwrap();
+        .unwrap_or(0);
+    if max_index == 0 {
+        log::debug!("Current forward index: 0, no settled forwards found");
+        return Ok(());
+    }
 
-    let Some(first_index) = rpc
+    let scid_aliases = build_scid_alias_map(peer_channels, rpc, &plugin, config.utf8).await;
+
+    // Fast path: fetch the last PAGE_SIZE indexes first (covers small nodes and
+    // recent-window queries in 2 RPCs total).
+    let mut rpc_calls: usize = 1;
+    let tail_start = max_index.saturating_sub(PAGE_SIZE - 1).max(1);
+    let tail_batch = rpc
         .call_typed(&ListforwardsRequest {
             status: Some(ListforwardsStatus::SETTLED),
             in_channel: None,
             out_channel: None,
             index: Some(ListforwardsIndex::UPDATED),
-            start: Some(1),
-            limit: Some(1),
+            start: Some(tail_start),
+            limit: Some(u32::try_from(PAGE_SIZE)?),
         })
         .await?
-        .forwards
-        .first()
-        .and_then(|f| f.updated_index)
-    else {
-        log::debug!("Current forward index: {current_index}, no settled forwards found");
-        return Ok(());
-    };
-    log::debug!("Current forward index: {current_index}, first index: {first_index}");
+        .forwards;
 
-    let mut loop_count = 0;
+    let mut tail_reached_cutoff = false;
+    let mut tail_rows: VecDeque<Forwards> = VecDeque::new();
+    for forward in tail_batch {
+        let Some(updated_index) = forward.updated_index else {
+            continue;
+        };
+        let Some(rt) = forward.resolved_time else {
+            log::warn!("Settled forward with updated_index:{updated_index} has no resolved time!");
+            continue;
+        };
+        let resolved_time = f64_to_u64_trunc(rt);
+        if resolved_time < cutoff_timestamp {
+            tail_reached_cutoff = true;
+            continue;
+        }
+        process_forward(
+            &forward,
+            resolved_time,
+            config,
+            &scid_aliases,
+            full_node_data,
+            Some((&mut tail_rows, config.forwards_limit)),
+        );
+    }
 
-    current_index = current_index.saturating_sub(PAGE_SIZE - 1);
-    let mut limit = u32::try_from(PAGE_SIZE)?;
+    let mut prefix_rows: VecDeque<Forwards> = VecDeque::new();
+    if tail_start > 1 && !tail_reached_cutoff {
+        if let Some(start_idx) =
+            find_forward_cutoff_index(rpc, tail_start, cutoff_timestamp, &mut rpc_calls).await?
+        {
+            let prefix_limit = if config.forwards_limit > 0 {
+                Some(config.forwards_limit.saturating_sub(tail_rows.len()))
+            } else {
+                None
+            };
+            let totals_only = prefix_limit == Some(0);
+            let page_limit = u32::try_from(FETCH_PAGE_SIZE)?;
+            let page_len_usize = usize::try_from(FETCH_PAGE_SIZE)?;
+            let mut cursor = start_idx;
 
-    while forwards_acc.oldest_updated >= forwards_acc.cutoff_timestamp {
-        loop_count += 1;
+            while cursor < tail_start {
+                rpc_calls += 1;
+                let batch = rpc
+                    .call_typed(&ListforwardsRequest {
+                        status: Some(ListforwardsStatus::SETTLED),
+                        in_channel: None,
+                        out_channel: None,
+                        index: Some(ListforwardsIndex::UPDATED),
+                        start: Some(cursor),
+                        limit: Some(page_limit),
+                    })
+                    .await?
+                    .forwards;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+                let mut last_idx = cursor;
+                let mut hit_tail = false;
+                let cap = prefix_limit.unwrap_or(0);
+                for forward in batch {
+                    let Some(idx) = forward.updated_index else {
+                        continue;
+                    };
+                    last_idx = idx;
+                    if idx >= tail_start {
+                        hit_tail = true;
+                        break;
+                    }
+                    let Some(rt) = forward.resolved_time else {
+                        log::warn!(
+                            "Settled forward with updated_index:{idx} has no resolved time!"
+                        );
+                        continue;
+                    };
+                    let resolved_time = f64_to_u64_trunc(rt);
+                    if resolved_time < cutoff_timestamp {
+                        continue;
+                    }
+                    process_forward(
+                        &forward,
+                        resolved_time,
+                        config,
+                        &scid_aliases,
+                        full_node_data,
+                        if totals_only {
+                            None
+                        } else {
+                            Some((&mut prefix_rows, cap))
+                        },
+                    );
+                }
+                if hit_tail || batch_len < page_len_usize {
+                    break;
+                }
+                cursor = last_idx + 1;
+            }
+        }
+    }
 
-        let settled_forwards = rpc
+    log::debug!(
+        "Build forwards table in {rpc_calls} calls. Total: {}ms",
+        now.elapsed().as_millis()
+    );
+
+    let mut combined = Vec::with_capacity(prefix_rows.len() + tail_rows.len());
+    combined.extend(prefix_rows);
+    combined.extend(tail_rows);
+    combined.sort_by_key(|x| x.resolved_time);
+    full_node_data.forwards = combined;
+
+    Ok(())
+}
+
+async fn build_scid_alias_map(
+    peer_channels: &[ListpeerchannelsChannels],
+    rpc: &mut ClnRpc,
+    plugin: &Plugin<PluginState>,
+    utf8: bool,
+) -> HashMap<ShortChannelId, String> {
+    let mut map = HashMap::with_capacity(peer_channels.len());
+    for chan in peer_channels {
+        let Some(scid) = chan.short_channel_id else {
+            continue;
+        };
+        let resolved = match get_alias(rpc, plugin, chan.peer_id).await {
+            Ok(alias) if alias != NO_ALIAS_SET && alias != NODE_GOSSIP_MISS => {
+                if utf8 {
+                    alias
+                } else {
+                    alias.replace(|c: char| !c.is_ascii(), "?")
+                }
+            }
+            _ => scid.to_string(),
+        };
+        map.insert(scid, resolved);
+    }
+    map
+}
+
+/// Locate the earliest `updated_index < tail_start` whose settled forward is
+/// near or at `cutoff_timestamp`, skipping arbitrary failed-forward gaps via
+/// exponential backward probing + binary search (`limit = 1`).
+async fn find_forward_cutoff_index(
+    rpc: &mut ClnRpc,
+    tail_start: u64,
+    cutoff_timestamp: u64,
+    rpc_calls: &mut usize,
+) -> Result<Option<u64>, Error> {
+    let mut hi_in = tail_start;
+    let mut step: u64 = PAGE_SIZE * 2;
+    let mut probe_base = tail_start;
+
+    let mut lo_old = loop {
+        let probe = probe_base.saturating_sub(step).max(1);
+        *rpc_calls += 1;
+        let first = rpc
             .call_typed(&ListforwardsRequest {
                 status: Some(ListforwardsStatus::SETTLED),
                 in_channel: None,
                 out_channel: None,
                 index: Some(ListforwardsIndex::UPDATED),
-                start: Some(current_index),
-                limit: Some(limit),
+                start: Some(probe),
+                limit: Some(1),
             })
             .await?
-            .forwards;
+            .forwards
+            .into_iter()
+            .next();
 
-        build_forwards_table(
-            rpc,
-            plugin,
-            forwards_acc,
-            config,
-            settled_forwards,
-            chanmap,
-            full_node_data,
-        )
-        .await?;
-
-        if current_index <= 1 || current_index <= first_index {
-            break;
+        match first.and_then(|f| {
+            f.updated_index
+                .map(|idx| (idx, f.resolved_time.map(f64_to_u64_trunc)))
+        }) {
+            None => {
+                hi_in = probe;
+                if probe == 1 {
+                    return Ok(None);
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, _)) if idx >= hi_in => {
+                hi_in = probe;
+                if probe == 1 {
+                    return Ok(None);
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => {
+                break idx;
+            }
+            Some((idx, _)) => {
+                hi_in = idx;
+                if probe == 1 {
+                    return Ok(Some(idx));
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
         }
-        limit = u32::min(u32::try_from(PAGE_SIZE)?, u32::try_from(current_index)?);
-        current_index = current_index.saturating_sub(PAGE_SIZE);
+    };
+
+    while hi_in.saturating_sub(lo_old) > PAGE_SIZE {
+        let mid = lo_old + (hi_in - lo_old) / 2;
+        *rpc_calls += 1;
+        let first = rpc
+            .call_typed(&ListforwardsRequest {
+                status: Some(ListforwardsStatus::SETTLED),
+                in_channel: None,
+                out_channel: None,
+                index: Some(ListforwardsIndex::UPDATED),
+                start: Some(mid),
+                limit: Some(1),
+            })
+            .await?
+            .forwards
+            .into_iter()
+            .next();
+
+        match first.and_then(|f| {
+            f.updated_index
+                .map(|idx| (idx, f.resolved_time.map(f64_to_u64_trunc)))
+        }) {
+            None => hi_in = mid,
+            Some((idx, _)) if idx >= hi_in => hi_in = mid,
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => lo_old = idx,
+            Some((idx, _)) => hi_in = idx,
+        }
     }
 
-    log::debug!(
-        "Build forwards table in {loop_count} calls. Total: {}ms",
-        now.elapsed().as_millis()
-    );
-
-    Ok(())
+    Ok(Some(lo_old + 1))
 }
 
-fn limit_and_sort_forwards_data(
-    forwards_acc: ForwardsAccumulator,
+fn process_forward(
+    forward: &ListforwardsForwards,
+    resolved_time: u64,
     config: &Config,
+    scid_aliases: &HashMap<ShortChannelId, String>,
     full_node_data: &mut FullNodeData,
+    rows_target: Option<(&mut VecDeque<Forwards>, usize)>,
 ) {
-    if config.forwards_limit > 0 && forwards_acc.forwards_map.len() > config.forwards_limit {
-        full_node_data.forwards = forwards_acc
-            .forwards_map
-            .into_values()
-            .rev()
-            .take(config.forwards_limit)
-            .rev()
-            .collect();
-    } else {
-        full_node_data.forwards = forwards_acc.forwards_map.into_values().collect();
-    }
+    let in_msats = Amount::msat(&forward.in_msat);
+    let out_msats = forward.out_msat.unwrap().msat();
+    let fee_msats = forward.fee_msat.unwrap().msat();
 
-    full_node_data.forwards.sort_by_key(|x| x.resolved_time);
-}
+    full_node_data.totals.forwards.count += 1;
+    accumulate_msat(&mut full_node_data.totals.forwards.amount_in_msat, in_msats);
+    accumulate_msat(
+        &mut full_node_data.totals.forwards.amount_out_msat,
+        out_msats,
+    );
+    accumulate_msat(&mut full_node_data.totals.forwards.fees_msat, fee_msats);
 
-async fn build_forwards_table(
-    rpc: &mut ClnRpc,
-    plugin: &Plugin<PluginState>,
-    forwards_acc: &mut ForwardsAccumulator,
-    config: &Config,
-    settled_forwards: Vec<ListforwardsForwards>,
-    chanmap: &BTreeMap<ShortChannelId, ListpeerchannelsChannels>,
-    full_node_data: &mut FullNodeData,
-) -> Result<(), Error> {
-    for forward in settled_forwards.into_iter().rev() {
-        let Some(updated_index) = forward.updated_index else {
-            continue;
-        };
-
-        let received_time = f64_to_u64_trunc(forward.received_time);
-        let resolved_time = if let Some(rt) = forward.resolved_time {
-            f64_to_u64_trunc(rt)
-        } else {
-            log::warn!("Settled forward with updated_index:{updated_index} has no resolved time!");
-            continue;
-        };
-        if forwards_acc.forwards_map.contains_key(&updated_index) {
-            continue;
-        }
-        if forwards_acc.filtered_set.contains(&updated_index) {
-            continue;
-        }
-        if resolved_time <= forwards_acc.oldest_updated {
-            forwards_acc.oldest_updated = resolved_time;
-        }
-        if resolved_time >= forwards_acc.cutoff_timestamp {
-            full_node_data.totals.forwards.count += 1;
-
-            let in_alias = get_alias_from_scid(forward.in_channel, chanmap, rpc, plugin).await;
-
-            let out_channel = forward.out_channel.unwrap();
-            let out_alias = get_alias_from_scid(out_channel, chanmap, rpc, plugin).await;
-
-            let mut should_filter = false;
-            if let Some(ff_msat) = config.forwards_filter_amt_msat {
-                if forward.in_msat.msat() <= ff_msat {
-                    should_filter = true;
-                }
-            }
-            let fee_msats = forward.fee_msat.unwrap().msat();
-            if let Some(ff_msat) = config.forwards_filter_fee_msat {
-                if fee_msats <= ff_msat {
-                    should_filter = true;
-                }
-            }
-
-            accumulate_msat(
-                &mut full_node_data.totals.forwards.amount_in_msat,
-                forward.in_msat.msat(),
-            );
-            let out_msats = forward.out_msat.unwrap().msat();
-            accumulate_msat(
-                &mut full_node_data.totals.forwards.amount_out_msat,
-                out_msats,
-            );
-            accumulate_msat(&mut full_node_data.totals.forwards.fees_msat, fee_msats);
-
-            if should_filter {
-                full_node_data.forwards_filter_stats.amt_sum_msat += Amount::msat(&forward.in_msat);
-                full_node_data.forwards_filter_stats.fee_sum_msat += fee_msats;
-                full_node_data.forwards_filter_stats.count += 1;
-                forwards_acc.filtered_set.insert(updated_index);
-            } else {
-                forwards_acc.forwards_map.insert(
-                    updated_index,
-                    Forwards {
-                        received_time,
-                        resolved_time,
-                        in_alias: if config.utf8 {
-                            in_alias
-                        } else {
-                            in_alias.replace(|c: char| !c.is_ascii(), "?")
-                        },
-                        in_channel: forward.in_channel,
-                        out_alias: if config.utf8 {
-                            out_alias
-                        } else {
-                            out_alias.replace(|c: char| !c.is_ascii(), "?")
-                        },
-                        out_channel,
-                        in_msats: Amount::msat(&forward.in_msat),
-                        out_msats,
-                        fee_msats,
-                        in_sats: rounded_div_u64(forward.in_msat.msat(), 1000),
-                        out_sats: rounded_div_u64(out_msats, 1_000),
-                        fee_sats: rounded_div_u64(fee_msats, 1_000),
-                        eff_fee_ppm: feeppm_effective_from_amts(forward.in_msat.msat(), out_msats),
-                    },
-                );
-            }
+    let mut should_filter = false;
+    if let Some(ff_msat) = config.forwards_filter_amt_msat {
+        if in_msats <= ff_msat {
+            should_filter = true;
         }
     }
-    Ok(())
+    if let Some(ff_msat) = config.forwards_filter_fee_msat {
+        if fee_msats <= ff_msat {
+            should_filter = true;
+        }
+    }
+
+    if should_filter {
+        full_node_data.forwards_filter_stats.amt_sum_msat += in_msats;
+        full_node_data.forwards_filter_stats.fee_sum_msat += fee_msats;
+        full_node_data.forwards_filter_stats.count += 1;
+        return;
+    }
+
+    let Some((rows, row_cap)) = rows_target else {
+        return;
+    };
+
+    let out_channel = forward.out_channel.unwrap();
+    let in_alias = scid_aliases
+        .get(&forward.in_channel)
+        .cloned()
+        .unwrap_or_else(|| forward.in_channel.to_string());
+    let out_alias = scid_aliases
+        .get(&out_channel)
+        .cloned()
+        .unwrap_or_else(|| out_channel.to_string());
+
+    let item = Forwards {
+        received_time: f64_to_u64_trunc(forward.received_time),
+        resolved_time,
+        in_alias,
+        in_channel: forward.in_channel,
+        out_alias,
+        out_channel,
+        in_msats,
+        out_msats,
+        fee_msats,
+        in_sats: rounded_div_u64(in_msats, 1_000),
+        out_sats: rounded_div_u64(out_msats, 1_000),
+        fee_sats: rounded_div_u64(fee_msats, 1_000),
+        eff_fee_ppm: feeppm_effective_from_amts(in_msats, out_msats),
+    };
+
+    if row_cap > 0 && rows.len() == row_cap {
+        rows.pop_front();
+    }
+    rows.push_back(item);
 }
 
 #[allow(clippy::too_many_lines)]

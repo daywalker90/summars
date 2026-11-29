@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     str::FromStr,
 };
@@ -21,7 +21,7 @@ use cln_rpc::{
         },
         responses::ListpaysPays,
     },
-    primitives::Amount,
+    primitives::{Amount, PublicKey},
 };
 use lightning_invoice::Bolt11Invoice;
 use strum::IntoEnumIterator;
@@ -45,6 +45,7 @@ use crate::{
     structs::{
         Config,
         DescriptionStatus,
+        FETCH_PAGE_SIZE,
         FullNodeData,
         MISSING_VALUE,
         NO_ALIAS_SET,
@@ -67,11 +68,22 @@ use crate::{
     },
 };
 
-struct PaysAccumulator {
-    oldest_updated: u64,
-    cutoff_timestamp: u64,
-    pays_map: BTreeMap<u64, Pays>,
-    filtered_set: HashSet<u64>,
+fn format_pay_alias(alias: &str, pk: PublicKey, utf8: bool) -> String {
+    if alias == NODE_GOSSIP_MISS || alias == NO_ALIAS_SET {
+        pk.to_string()
+    } else if utf8 {
+        alias.to_owned()
+    } else {
+        alias.replace(|c: char| !c.is_ascii(), "?")
+    }
+}
+
+fn build_pay_alias_cache(plugin: &Plugin<PluginState>, utf8: bool) -> HashMap<PublicKey, String> {
+    let alias_map = plugin.state().alias_map.lock();
+    alias_map
+        .iter()
+        .map(|(&pk, alias)| (pk, format_pay_alias(alias, pk, utf8)))
+        .collect()
 }
 
 pub async fn gather_pays_data(
@@ -93,25 +105,152 @@ pub async fn gather_pays_data(
             config.pays
         )
     })?;
-
-    let oldest_updated = now_utc;
-
-    let pays_map: BTreeMap<u64, Pays> = BTreeMap::new();
-
-    let filtered_set: HashSet<u64> = HashSet::new();
-
-    let mut pays_acc = PaysAccumulator {
-        oldest_updated,
-        cutoff_timestamp,
-        pays_map,
-        filtered_set,
-    };
-
-    process_pay_batches(&plugin, now, &mut pays_acc, config, rpc, full_node_data).await?;
-
-    limit_and_sort_pays_data(pays_acc, config, full_node_data);
-
     let description_wanted = config.pays_columns.contains(&PaysColumns::description) || config.json;
+    let preimage_wanted = config.pays_columns.contains(&PaysColumns::preimage) || config.json;
+
+    let max_index = rpc
+        .call_typed(&WaitRequest {
+            indexname: WaitIndexname::UPDATED,
+            subsystem: WaitSubsystem::SENDPAYS,
+            nextvalue: 0,
+        })
+        .await?
+        .updated
+        .unwrap_or(0);
+    if max_index == 0 {
+        log::debug!("Current pays index: 0, no completed pays found");
+        return Ok(());
+    }
+
+    let mut alias_cache = build_pay_alias_cache(&plugin, config.utf8);
+    let mut rpc_calls: usize = 1;
+    let tail_start = max_index.saturating_sub(PAGE_SIZE - 1).max(1);
+    let tail_batch = rpc
+        .call_typed(&ListpaysRequest {
+            bolt11: None,
+            payment_hash: None,
+            status: Some(ListpaysStatus::COMPLETE),
+            index: Some(ListpaysIndex::UPDATED),
+            start: Some(tail_start),
+            limit: Some(u32::try_from(PAGE_SIZE)?),
+        })
+        .await?
+        .pays;
+
+    let mut tail_reached_cutoff = false;
+    let mut tail_rows: VecDeque<Pays> = VecDeque::new();
+    for pay in tail_batch {
+        let Some(_updated_index) = pay.updated_index else {
+            continue;
+        };
+        let Some(completed_at) = pay.completed_at else {
+            continue;
+        };
+        if completed_at < cutoff_timestamp {
+            tail_reached_cutoff = true;
+            continue;
+        }
+        process_pay(
+            pay,
+            completed_at,
+            config,
+            description_wanted,
+            preimage_wanted,
+            &mut alias_cache,
+            full_node_data,
+            rpc,
+            &plugin,
+            Some((&mut tail_rows, config.pays_limit)),
+        )
+        .await?;
+    }
+
+    let mut prefix_rows: VecDeque<Pays> = VecDeque::new();
+    if tail_start > 1 && !tail_reached_cutoff {
+        if let Some(start_idx) =
+            find_pay_cutoff_index(rpc, tail_start, cutoff_timestamp, &mut rpc_calls).await?
+        {
+            let prefix_limit = if config.pays_limit > 0 {
+                Some(config.pays_limit.saturating_sub(tail_rows.len()))
+            } else {
+                None
+            };
+            let totals_only = prefix_limit == Some(0);
+            let page_limit = u32::try_from(FETCH_PAGE_SIZE)?;
+            let page_len_usize = usize::try_from(FETCH_PAGE_SIZE)?;
+            let mut cursor = start_idx;
+
+            while cursor < tail_start {
+                rpc_calls += 1;
+                let batch = rpc
+                    .call_typed(&ListpaysRequest {
+                        bolt11: None,
+                        payment_hash: None,
+                        status: Some(ListpaysStatus::COMPLETE),
+                        index: Some(ListpaysIndex::UPDATED),
+                        start: Some(cursor),
+                        limit: Some(page_limit),
+                    })
+                    .await?
+                    .pays;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+                let mut last_idx = cursor;
+                let mut hit_tail = false;
+                let cap = prefix_limit.unwrap_or(0);
+                for pay in batch {
+                    let Some(idx) = pay.updated_index else {
+                        continue;
+                    };
+                    last_idx = idx;
+                    if idx >= tail_start {
+                        hit_tail = true;
+                        break;
+                    }
+                    let Some(completed_at) = pay.completed_at else {
+                        continue;
+                    };
+                    if completed_at < cutoff_timestamp {
+                        continue;
+                    }
+                    process_pay(
+                        pay,
+                        completed_at,
+                        config,
+                        description_wanted,
+                        preimage_wanted,
+                        &mut alias_cache,
+                        full_node_data,
+                        rpc,
+                        &plugin,
+                        if totals_only {
+                            None
+                        } else {
+                            Some((&mut prefix_rows, cap))
+                        },
+                    )
+                    .await?;
+                }
+                if hit_tail || batch_len < page_len_usize {
+                    break;
+                }
+                cursor = last_idx + 1;
+            }
+        }
+    }
+
+    log::debug!(
+        "Build pays table in {rpc_calls} calls. Total: {}ms",
+        now.elapsed().as_millis()
+    );
+
+    let mut combined = Vec::with_capacity(prefix_rows.len() + tail_rows.len());
+    combined.extend(prefix_rows);
+    combined.extend(tail_rows);
+    combined.sort_by_key(|x| x.completed_at);
+    full_node_data.pays = combined;
 
     if description_wanted {
         extract_pay_descriptions(now, rpc, full_node_data).await?;
@@ -120,210 +259,193 @@ pub async fn gather_pays_data(
     Ok(())
 }
 
-async fn process_pay_batches(
-    plugin: &Plugin<PluginState>,
-    now: Instant,
-    pays_acc: &mut PaysAccumulator,
-    config: &Config,
+async fn find_pay_cutoff_index(
     rpc: &mut ClnRpc,
-    full_node_data: &mut FullNodeData,
-) -> Result<(), Error> {
-    let mut current_index = rpc
-        .call_typed(&WaitRequest {
-            indexname: WaitIndexname::UPDATED,
-            subsystem: WaitSubsystem::SENDPAYS,
-            nextvalue: 0,
-        })
-        .await?
-        .updated
-        .unwrap();
+    tail_start: u64,
+    cutoff_timestamp: u64,
+    rpc_calls: &mut usize,
+) -> Result<Option<u64>, Error> {
+    let mut hi_in = tail_start;
+    let mut step: u64 = PAGE_SIZE * 2;
+    let mut probe_base = tail_start;
 
-    let Some(first_index) = rpc
-        .call_typed(&ListpaysRequest {
-            bolt11: None,
-            payment_hash: None,
-            status: Some(ListpaysStatus::COMPLETE),
-            index: Some(ListpaysIndex::UPDATED),
-            start: Some(1),
-            limit: Some(1),
-        })
-        .await?
-        .pays
-        .first()
-        .and_then(|p| p.updated_index)
-    else {
-        log::debug!("Current pays index: {current_index}, no completed pays found");
-        return Ok(());
-    };
-    log::debug!("Current pays index: {current_index}, first index: {first_index}");
-
-    let mut loop_count = 0;
-
-    current_index = current_index.saturating_sub(PAGE_SIZE - 1);
-    let mut limit = u32::try_from(PAGE_SIZE)?;
-
-    while pays_acc.oldest_updated >= pays_acc.cutoff_timestamp {
-        loop_count += 1;
-
-        let pays = rpc
+    let mut lo_old = loop {
+        let probe = probe_base.saturating_sub(step).max(1);
+        *rpc_calls += 1;
+        let first = rpc
             .call_typed(&ListpaysRequest {
                 bolt11: None,
                 payment_hash: None,
                 status: Some(ListpaysStatus::COMPLETE),
                 index: Some(ListpaysIndex::UPDATED),
-                start: Some(current_index),
-                limit: Some(limit),
+                start: Some(probe),
+                limit: Some(1),
             })
             .await?
-            .pays;
+            .pays
+            .into_iter()
+            .next();
 
-        build_pays_table(pays_acc, config, pays, full_node_data, rpc, plugin).await?;
-
-        if current_index <= 1 || current_index <= first_index {
-            break;
+        match first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))) {
+            None => {
+                hi_in = probe;
+                if probe == 1 {
+                    return Ok(None);
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, _)) if idx >= hi_in => {
+                hi_in = probe;
+                if probe == 1 {
+                    return Ok(None);
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => {
+                break idx;
+            }
+            Some((idx, _)) => {
+                hi_in = idx;
+                if probe == 1 {
+                    return Ok(Some(idx));
+                }
+                probe_base = probe;
+                step = step.saturating_mul(2);
+            }
         }
-        limit = u32::min(u32::try_from(PAGE_SIZE)?, u32::try_from(current_index)?);
-        current_index = current_index.saturating_sub(PAGE_SIZE);
+    };
+
+    while hi_in.saturating_sub(lo_old) > PAGE_SIZE {
+        let mid = lo_old + (hi_in - lo_old) / 2;
+        *rpc_calls += 1;
+        let first = rpc
+            .call_typed(&ListpaysRequest {
+                bolt11: None,
+                payment_hash: None,
+                status: Some(ListpaysStatus::COMPLETE),
+                index: Some(ListpaysIndex::UPDATED),
+                start: Some(mid),
+                limit: Some(1),
+            })
+            .await?
+            .pays
+            .into_iter()
+            .next();
+
+        match first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))) {
+            None => hi_in = mid,
+            Some((idx, _)) if idx >= hi_in => hi_in = mid,
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => lo_old = idx,
+            Some((idx, _)) => hi_in = idx,
+        }
     }
 
-    log::debug!(
-        "Build pays table in {loop_count} calls. Total: {}ms",
-        now.elapsed().as_millis()
-    );
-
-    Ok(())
+    Ok(Some(lo_old + 1))
 }
 
-fn limit_and_sort_pays_data(
-    pays_acc: PaysAccumulator,
+#[allow(clippy::too_many_arguments)]
+async fn process_pay(
+    pay: ListpaysPays,
+    completed_at: u64,
     config: &Config,
-    full_node_data: &mut FullNodeData,
-) {
-    if config.pays_limit > 0 && pays_acc.pays_map.len() > config.pays_limit {
-        full_node_data.pays = pays_acc
-            .pays_map
-            .into_values()
-            .rev()
-            .take(config.pays_limit)
-            .rev()
-            .collect();
-    } else {
-        full_node_data.pays = pays_acc.pays_map.into_values().collect();
-    }
-
-    full_node_data.pays.sort_by_key(|x| x.completed_at);
-}
-
-async fn build_pays_table(
-    pays_acc: &mut PaysAccumulator,
-    config: &Config,
-    pays: Vec<ListpaysPays>,
+    description_wanted: bool,
+    preimage_wanted: bool,
+    alias_cache: &mut HashMap<PublicKey, String>,
     full_node_data: &mut FullNodeData,
     rpc: &mut ClnRpc,
     plugin: &Plugin<PluginState>,
+    rows_target: Option<(&mut VecDeque<Pays>, usize)>,
 ) -> Result<(), Error> {
-    for pay in pays.into_iter().rev() {
-        let Some(updated_index) = pay.updated_index else {
-            continue;
-        };
-
-        let Some(completed_at) = pay.completed_at else {
-            continue;
-        };
-
-        if pays_acc.pays_map.contains_key(&updated_index) {
-            continue;
-        }
-
-        if pays_acc.filtered_set.contains(&updated_index) {
-            continue;
-        }
-
-        if completed_at <= pays_acc.oldest_updated {
-            pays_acc.oldest_updated = completed_at;
-        }
-
-        if completed_at < pays_acc.cutoff_timestamp {
-            continue;
-        }
-
-        let mut fee_msat = None;
-        let mut fee_sats = None;
-        let mut msats_requested = None;
-        let mut sats_requested = None;
-        let mut destination_alias = None;
-
-        let mut is_self_pay = false;
-
-        if let Some(dest) = pay.destination {
-            if dest == full_node_data.my_pubkey {
-                is_self_pay = true;
-            }
-            destination_alias = Some(get_alias(rpc, plugin, dest).await?);
-        }
-
-        let msats_sent = if let Some(amt_sent) = pay.amount_sent_msat {
-            amt_sent.msat()
-        } else {
-            log::warn!(
-                "Completed pay with payment_hash {} has no amount_sent_msat",
-                pay.payment_hash
-            );
-            continue;
-        };
-
-        if let Some(amount_msat) = pay.amount_msat.map(|a| Amount::msat(&a)) {
-            msats_requested = Some(amount_msat);
-            fee_msat = Some(msats_sent.saturating_sub(amount_msat));
-            fee_sats = Some(rounded_div_u64(fee_msat.unwrap(), 1_000));
-            sats_requested = Some(rounded_div_u64(amount_msat, 1_000));
-        }
-
-        accumulate_totals(
-            is_self_pay,
-            fee_msat,
-            full_node_data,
-            msats_requested,
-            msats_sent,
+    let msats_sent = if let Some(amt_sent) = pay.amount_sent_msat {
+        amt_sent.msat()
+    } else {
+        log::warn!(
+            "Completed pay with payment_hash {} has no amount_sent_msat",
+            pay.payment_hash
         );
+        return Ok(());
+    };
 
-        let (description_status, description) =
-            get_pay_description_and_status(pay.description, pay.bolt11, pay.bolt12);
+    let is_self_pay = pay.destination == Some(full_node_data.my_pubkey);
+    let msats_requested = pay.amount_msat.map(|a| Amount::msat(&a));
+    let fee_msat = msats_requested
+        .map(|amt| {
+            msats_sent.checked_sub(amt).ok_or_else(|| {
+                anyhow!(
+                    "Completed pay {} has amount_sent_msat ({msats_sent}) smaller than amount_msat ({amt})",
+                    pay.payment_hash
+                )
+            })
+        })
+        .transpose()?;
 
-        if is_self_pay {
-            full_node_data.totals.pays.self_count += 1;
-            pays_acc.filtered_set.insert(updated_index);
-        } else {
-            full_node_data.totals.pays.count += 1;
-            pays_acc.pays_map.insert(
-                updated_index,
-                Pays {
-                    completed_at,
-                    payment_hash: pay.payment_hash.to_string(),
-                    msats_sent,
-                    sats_sent: rounded_div_u64(msats_sent, 1_000),
-                    destination: if let Some(dest) = destination_alias {
-                        if dest == NODE_GOSSIP_MISS || dest == NO_ALIAS_SET {
-                            Some(pay.destination.unwrap().to_string())
-                        } else if config.utf8 {
-                            Some(dest)
-                        } else {
-                            Some(dest.replace(|c: char| !c.is_ascii(), "?"))
-                        }
-                    } else {
-                        None
-                    },
-                    description,
-                    preimage: hex_encode(&pay.preimage.unwrap().to_vec()),
-                    msats_requested,
-                    sats_requested,
-                    fee_msats: fee_msat,
-                    fee_sats,
-                    description_status,
-                },
-            );
-        }
+    accumulate_totals(
+        is_self_pay,
+        fee_msat,
+        full_node_data,
+        msats_requested,
+        msats_sent,
+    );
+
+    if is_self_pay {
+        full_node_data.totals.pays.self_count += 1;
+        return Ok(());
     }
+
+    full_node_data.totals.pays.count += 1;
+
+    let Some((rows, row_cap)) = rows_target else {
+        return Ok(());
+    };
+
+    let destination = if let Some(dest) = pay.destination {
+        if let Some(cached) = alias_cache.get(&dest) {
+            Some(cached.clone())
+        } else {
+            let alias = get_alias(rpc, plugin, dest).await?;
+            let resolved = format_pay_alias(&alias, dest, config.utf8);
+            alias_cache.insert(dest, resolved.clone());
+            Some(resolved)
+        }
+    } else {
+        None
+    };
+
+    let (description_status, description) = if description_wanted {
+        get_pay_description_and_status(pay.description, pay.bolt11, pay.bolt12, row_cap == 0)
+    } else {
+        (DescriptionStatus::Processed, None)
+    };
+
+    let preimage = if preimage_wanted {
+        pay.preimage
+            .map(|p| hex_encode(&p.to_vec()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let item = Pays {
+        completed_at,
+        payment_hash: pay.payment_hash.to_string(),
+        msats_sent,
+        sats_sent: rounded_div_u64(msats_sent, 1_000),
+        destination,
+        description,
+        preimage,
+        msats_requested,
+        sats_requested: msats_requested.map(|a| rounded_div_u64(a, 1_000)),
+        fee_msats: fee_msat,
+        fee_sats: fee_msat.map(|f| rounded_div_u64(f, 1_000)),
+        description_status,
+    };
+
+    if row_cap > 0 && rows.len() == row_cap {
+        rows.pop_front();
+    }
+    rows.push_back(item);
     Ok(())
 }
 
@@ -331,20 +453,28 @@ fn get_pay_description_and_status(
     description: Option<String>,
     bolt11: Option<String>,
     bolt12: Option<String>,
+    decode_bolt11_inline: bool,
 ) -> (DescriptionStatus, Option<String>) {
-    let mut description_status = DescriptionStatus::Processed;
-    let description = if let Some(desc) = description {
-        Some(desc)
+    if let Some(desc) = description {
+        (DescriptionStatus::Processed, Some(desc))
     } else if let Some(b11) = bolt11 {
-        description_status = DescriptionStatus::Bolt11;
-        Some(b11)
+        if decode_bolt11_inline {
+            let desc = match Bolt11Invoice::from_str(&b11) {
+                Ok(decoded) => Some(decoded.description().to_string()),
+                Err(_) => {
+                    log::warn!("Could not decode bolt11, skipping");
+                    None
+                }
+            };
+            (DescriptionStatus::Processed, desc)
+        } else {
+            (DescriptionStatus::Bolt11, Some(b11))
+        }
     } else if let Some(b12) = bolt12 {
-        description_status = DescriptionStatus::Bolt12;
-        Some(b12)
+        (DescriptionStatus::Bolt12, Some(b12))
     } else {
-        None
-    };
-    (description_status, description)
+        (DescriptionStatus::Processed, None)
+    }
 }
 
 fn accumulate_totals(

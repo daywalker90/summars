@@ -1,6 +1,4 @@
 use std::{
-    collections::BTreeMap,
-    fmt::Write,
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
@@ -11,7 +9,7 @@ use cln_plugin::{Error, Plugin};
 use cln_rpc::{
     ClnRpc,
     model::{requests::ListnodesRequest, responses::ListpeerchannelsChannels},
-    primitives::{ChannelState, PublicKey, ShortChannelId},
+    primitives::{ChannelState, PublicKey},
 };
 use fixed_decimal::{FixedInteger, Sign, UnsignedDecimal};
 use icu_datetime::{DateTimeFormatter, fieldsets};
@@ -180,11 +178,14 @@ pub fn timestamp_to_localized_datetime_string(
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut hex_string = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut hex_string, "{byte:02x}").unwrap();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    hex_string
+    // SAFETY: `HEX` contains only ASCII bytes.
+    String::from_utf8(out).unwrap()
 }
 
 pub fn sort_columns<C: TableColumn>(
@@ -270,25 +271,6 @@ pub async fn get_alias(
                 Ok(new_alias.to_owned())
             }
         }
-    }
-}
-
-pub async fn get_alias_from_scid(
-    scid: ShortChannelId,
-    chanmap: &BTreeMap<ShortChannelId, ListpeerchannelsChannels>,
-    rpc: &mut ClnRpc,
-    plugin: &Plugin<PluginState>,
-) -> String {
-    let Some(listpeerchannel) = chanmap.get(&scid) else {
-        return scid.to_string();
-    };
-    let Ok(alias) = get_alias(rpc, plugin, listpeerchannel.peer_id).await else {
-        return scid.to_string();
-    };
-    if alias == NO_ALIAS_SET || alias == NODE_GOSSIP_MISS {
-        scid.to_string()
-    } else {
-        alias
     }
 }
 
