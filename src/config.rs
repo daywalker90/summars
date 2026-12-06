@@ -156,7 +156,7 @@ fn validate_exclude_states_input(input: &str) -> Result<ExcludeStates, Error> {
         .filter(|&c| !c.is_whitespace())
         .collect::<String>()
         .to_ascii_uppercase();
-    let split_input: Vec<&str> = cleaned_input.split(',').collect();
+    let split_input: Vec<&str> = cleaned_input.split(',').filter(|s| !s.is_empty()).collect();
     if split_input.contains(&"PUBLIC") && split_input.contains(&"PRIVATE") {
         return Err(anyhow!("Can only filter `PUBLIC` OR `PRIVATE`, not both."));
     }
@@ -473,5 +473,30 @@ mod tests {
         config.forwards_limit = 10;
         assert!(validateargs(json!([]), &mut config).is_err());
         assert!(validateargs(json!({}), &mut config).is_err());
+    }
+
+    #[test]
+    fn test_validate_exclude_states_empty_and_trailing_commas() {
+        let empty = validate_exclude_states_input("").unwrap();
+        assert!(empty.channel_states.is_empty());
+        assert!(empty.channel_visibility.is_none());
+        assert!(empty.connection_status.is_none());
+
+        let whitespace = validate_exclude_states_input(" , ").unwrap();
+        assert!(whitespace.channel_states.is_empty());
+        assert!(whitespace.channel_visibility.is_none());
+        assert!(whitespace.connection_status.is_none());
+
+        let trailing = validate_exclude_states_input("ok, private,").unwrap();
+        assert_eq!(trailing.channel_states.len(), 1);
+        assert!(matches!(
+            trailing.channel_visibility,
+            Some(ChannelVisibility::Private)
+        ));
+        assert!(trailing.connection_status.is_none());
+
+        assert!(validate_exclude_states_input("PUBLIC,PRIVATE").is_err());
+        assert!(validate_exclude_states_input("ONLINE,OFFLINE").is_err());
+        assert!(validate_exclude_states_input("NOT_A_STATE").is_err());
     }
 }
