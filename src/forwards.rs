@@ -235,18 +235,22 @@ async fn build_scid_alias_map(
 ) -> HashMap<ShortChannelId, String> {
     let mut map = HashMap::with_capacity(peer_channels.len());
     for chan in peer_channels {
-        let Some(scid) = chan.short_channel_id else {
+        let Some(scid) = chan
+            .short_channel_id
+            .or_else(|| chan.alias.as_ref().and_then(|a| a.local))
+        else {
             continue;
         };
-        let resolved = match get_alias(rpc, plugin, chan.peer_id).await {
-            Ok(alias) if alias != NO_ALIAS_SET && alias != NODE_GOSSIP_MISS => {
-                if utf8 {
-                    alias
-                } else {
-                    alias.replace(|c: char| !c.is_ascii(), "?")
-                }
-            }
-            _ => scid.to_string(),
+        let Ok(alias) = get_alias(rpc, plugin, chan.peer_id).await else {
+            continue;
+        };
+        if alias == NO_ALIAS_SET || alias == NODE_GOSSIP_MISS {
+            continue;
+        }
+        let resolved = if utf8 {
+            alias
+        } else {
+            alias.replace(|c: char| !c.is_ascii(), "?")
         };
         map.insert(scid, resolved);
     }
