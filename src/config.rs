@@ -55,8 +55,9 @@ pub async fn setconfig_callback(
     })?;
 
     let mut config = plugin.state().config.lock();
+    let mut updated_config = config.clone();
 
-    check_option(&mut config, opt, &opt_value).map_err(|e| {
+    check_option(&mut updated_config, opt, &opt_value).map_err(|e| {
         anyhow!(json!(RpcError {
             code: Some(-32602),
             message: e.to_string(),
@@ -71,6 +72,8 @@ pub async fn setconfig_callback(
             data: None
         }))
     })?;
+
+    *config = updated_config;
 
     Ok(json!({}))
 }
