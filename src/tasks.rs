@@ -22,7 +22,7 @@ use cln_rpc::{
 };
 use serde_json::json;
 use tokio::{
-    fs::{self, File},
+    fs,
     time::{self, Instant},
 };
 
@@ -183,16 +183,32 @@ pub async fn trace_availability(plugin: Plugin<PluginState>) -> Result<(), Error
     let mut persistpeers: BTreeMap<PublicKey, PeerAvailability>;
 
     match availdbfilecontent {
-        Ok(file) => persistpeers = serde_json::from_str(&file).unwrap_or(BTreeMap::new()),
+        Ok(file) => {
+            if file.trim().is_empty() {
+                persistpeers = BTreeMap::new();
+            } else {
+                persistpeers = match serde_json::from_str(&file) {
+                    Ok(peers) => peers,
+                    Err(e) => {
+                        log::warn!(
+                            "Could not parse {}: {}. Starting with empty availability DB.",
+                            availdbfile.display(),
+                            e
+                        );
+                        BTreeMap::new()
+                    }
+                };
+            }
+        }
         Err(e) => {
             log::warn!(
                 "Could not open {}: {}. Maybe this is the first time using summars? \
             Creating new file.",
-                availdbfile.to_str().unwrap(),
+                availdbfile.display(),
                 e
             );
             fs::create_dir_all(&summarsdir).await?;
-            File::create(&availdbfile).await?;
+            fs::write(&availdbfile, "{}").await?;
             persistpeers = BTreeMap::new();
         }
     }
