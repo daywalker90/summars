@@ -15,6 +15,7 @@ use cln_rpc::{
         },
         responses::{
             GetinfoAddressType,
+            GetinfoBindingType,
             GetinfoResponse,
             ListfundsOutputsStatus,
             ListfundsResponse,
@@ -936,56 +937,39 @@ fn build_summary_table(
 }
 
 fn get_addrstr(getinfo: &GetinfoResponse) -> String {
-    let mut address = None;
-    if !getinfo.address.is_empty() {
-        if getinfo
-            .address
+    let address = getinfo
+        .address
+        .iter()
+        .find(|x| matches!(x.item_type, GetinfoAddressType::IPV4) && x.address.is_some())
+        .or_else(|| getinfo.address.iter().find(|x| x.address.is_some()))
+        .or_else(|| getinfo.address.first());
+
+    if let Some(a) = address {
+        return format!(
+            "{}@{}",
+            getinfo.id,
+            format_host_port(a.address.as_deref().unwrap_or("missing address"), a.port)
+        );
+    }
+
+    if let Some(bind) = &getinfo.binding {
+        let bindaddr = bind
             .iter()
-            .any(|x| matches!(x.item_type, GetinfoAddressType::IPV4))
-        {
-            address = Some(
-                getinfo
-                    .address
-                    .iter()
-                    .find(|x| matches!(x.item_type, GetinfoAddressType::IPV4))
-                    .unwrap()
-                    .clone(),
+            .find(|x| matches!(x.item_type, GetinfoBindingType::IPV4) && x.address.is_some())
+            .or_else(|| bind.iter().find(|x| x.address.is_some()));
+        if let Some(baddr) = bindaddr {
+            return format!(
+                "{}@{}",
+                getinfo.id,
+                format_host_port(
+                    baddr.address.as_deref().unwrap_or("missing address"),
+                    baddr.port.unwrap_or(9735),
+                )
             );
-        } else {
-            address = Some(getinfo.address.first().unwrap().clone());
         }
     }
 
-    let mut bindaddr = None;
-    if address.is_none() {
-        if let Some(bind) = &getinfo.binding {
-            if !bind.is_empty() {
-                bindaddr = Some(bind.first().unwrap().clone());
-            }
-        }
-    }
-    match address {
-        Some(a) => {
-            format!(
-                "{}@{}",
-                getinfo.id,
-                format_host_port(a.address.as_deref().unwrap_or("missing address"), a.port)
-            )
-        }
-        None => match bindaddr {
-            Some(baddr) => {
-                format!(
-                    "{}@{}",
-                    getinfo.id,
-                    format_host_port(
-                        baddr.address.as_deref().unwrap_or("missing address"),
-                        baddr.port.unwrap_or(9735),
-                    )
-                )
-            }
-            None => "No addresses found!".to_owned(),
-        },
-    }
+    "No addresses found!".to_owned()
 }
 
 async fn gather_closed_channels_data(
@@ -1326,5 +1310,41 @@ mod tests {
             invoices_to_json_value(vec![inv_with_desc, inv_no_desc]),
             expected_inv
         );
+    }
+
+    #[test]
+    fn test_get_addrstr_skips_local_socket_binding() {
+        let pubkey = "020000000000000000000000000000000000000000000000000000000000000001";
+        let base_info = |binding: serde_json::Value| -> GetinfoResponse {
+            serde_json::from_value(json!({
+                "id": pubkey,
+                "alias": "test",
+                "color": "000000",
+                "num_peers": 0,
+                "num_pending_channels": 0,
+                "num_active_channels": 0,
+                "num_inactive_channels": 0,
+                "version": "v26.06",
+                "lightning-dir": "/tmp",
+                "blockheight": 1,
+                "network": "regtest",
+                "fees_collected_msat": 0,
+                "address": [],
+                "binding": binding,
+            }))
+            .unwrap()
+        };
+
+        let info_mixed = base_info(json!([
+            { "type": "local socket", "socket": "/tmp/sock" },
+            { "type": "ipv6", "address": "::1", "port": 9736 },
+            { "type": "ipv4", "address": "127.0.0.1", "port": 9735 }
+        ]));
+        assert_eq!(get_addrstr(&info_mixed), format!("{pubkey}@127.0.0.1:9735"));
+
+        let info_socket_only = base_info(json!([
+            { "type": "local socket", "socket": "/tmp/sock" }
+        ]));
+        assert_eq!(get_addrstr(&info_socket_only), "No addresses found!");
     }
 }
