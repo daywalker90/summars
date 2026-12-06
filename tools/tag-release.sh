@@ -14,7 +14,7 @@ file_contains_version() {
     local version="$1"
     local file="$2"
 
-    if grep -q "$version" "$file"; then
+    if grep -Fq "$version" "$file"; then
         return 0
     else
         return 1
@@ -49,7 +49,7 @@ if ! file_contains_version "$version" "CHANGELOG.md"; then
 fi
 
 # Extract version from Cargo.toml [package] section
-cargo_version=$(awk -F '"' '/^\[package\]/ {p=1} p && /version/ {print $2; exit}' Cargo.toml)
+cargo_version=$(awk -F '"' '/^\[package\]/ {p=1} p && /^[[:space:]]*version[[:space:]]*=/ {print $2; exit}' Cargo.toml)
 coffee_version=$(grep '^[[:space:]]*version:' coffee.yml | awk '{print $2}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
 if [ "$cargo_version" != "$version" ]; then
