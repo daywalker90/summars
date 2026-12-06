@@ -278,7 +278,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_utf8: DefaultBooleanConfigOption = ConfigOption::new_bool_with_default(
         Opt::Utf8.as_key(),
         default_config.utf8,
-        "Switch on/off special characters in node alias.",
+        "Enable or disable UTF-8 characters in node aliases and `GRAPH_SATS`.",
     )
     .dynamic();
 
@@ -286,7 +286,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_style: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::Style.as_key(),
         &default_style,
-        "Set style for the summary table.",
+        "Set the table style for the summary and closed channels tables.",
     )
     .dynamic();
 
