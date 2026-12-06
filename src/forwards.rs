@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::{Error, anyhow};
-use chrono::Utc;
 use cln_plugin::Plugin;
 use cln_rpc::{
     ClnRpc,
@@ -40,8 +39,10 @@ use crate::{
         Forwards,
         ForwardsColumns,
         FullNodeData,
+        MISSING_VALUE,
         NO_ALIAS_SET,
         NODE_GOSSIP_MISS,
+        Opt,
         PAGE_SIZE,
         PluginState,
         TableColumn,
@@ -52,10 +53,12 @@ use crate::{
         accumulate_msat,
         apply_cell_width_fast,
         apply_column_width,
+        current_cutoff_timestamp,
         f64_to_u64_trunc,
         feeppm_effective_from_amts,
         find_cutoff_index,
         get_alias,
+        malformed_entries_footer,
         rounded_div_u64,
     },
 };
@@ -68,18 +71,7 @@ pub async fn gather_forwards_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = u64::try_from(Utc::now().timestamp())
-        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
-    let config_forwards_sec = config
-        .forwards
-        .checked_mul(60 * 60)
-        .ok_or_else(|| anyhow!("summars-forwards overflow: `{}` hours", config.forwards))?;
-    let cutoff_timestamp = now_utc.checked_sub(config_forwards_sec).ok_or_else(|| {
-        anyhow!(
-            "summars-forwards (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
-            config.forwards
-        )
-    })?;
+    let cutoff_timestamp = current_cutoff_timestamp(config.forwards, Opt::Forwards.as_key())?;
 
     let max_index = rpc
         .call_typed(&WaitRequest {
@@ -120,7 +112,10 @@ pub async fn gather_forwards_data(
             continue;
         };
         let Some(rt) = forward.resolved_time else {
-            log::warn!("Settled forward with updated_index:{updated_index} has no resolved time!");
+            log::warn!(
+                "Skipping malformed settled forward with updated_index:{updated_index}: missing resolved_time"
+            );
+            full_node_data.malformed_counts.forwards += 1;
             continue;
         };
         let resolved_time = f64_to_u64_trunc(rt);
@@ -135,7 +130,7 @@ pub async fn gather_forwards_data(
             &scid_aliases,
             full_node_data,
             Some((&mut tail_rows, config.forwards_limit)),
-        );
+        )?;
     }
 
     let mut prefix_rows: VecDeque<Forwards> = VecDeque::new();
@@ -184,8 +179,9 @@ pub async fn gather_forwards_data(
                     }
                     let Some(rt) = forward.resolved_time else {
                         log::warn!(
-                            "Settled forward with updated_index:{idx} has no resolved time!"
+                            "Skipping malformed settled forward with updated_index:{idx}: missing resolved_time"
                         );
+                        full_node_data.malformed_counts.forwards += 1;
                         continue;
                     };
                     let resolved_time = f64_to_u64_trunc(rt);
@@ -203,7 +199,7 @@ pub async fn gather_forwards_data(
                         } else {
                             Some((&mut prefix_rows, cap))
                         },
-                    );
+                    )?;
                 }
                 if hit_tail || batch_len < page_len_usize {
                     break;
@@ -241,8 +237,15 @@ async fn build_scid_alias_map(
         else {
             continue;
         };
-        let Ok(alias) = get_alias(rpc, plugin, chan.peer_id).await else {
-            continue;
+        let alias = match get_alias(rpc, plugin, chan.peer_id).await {
+            Ok(alias) => alias,
+            Err(e) => {
+                log::warn!(
+                    "Could not resolve alias for peer {} (scid {scid}): {e}",
+                    chan.peer_id
+                );
+                continue;
+            }
         };
         if alias == NO_ALIAS_SET || alias == NODE_GOSSIP_MISS {
             continue;
@@ -309,18 +312,44 @@ fn process_forward(
     scid_aliases: &HashMap<ShortChannelId, String>,
     full_node_data: &mut FullNodeData,
     rows_target: Option<(&mut VecDeque<Forwards>, usize)>,
-) {
+) -> Result<(), Error> {
     let in_msats = Amount::msat(&forward.in_msat);
-    let out_msats = forward.out_msat.unwrap().msat();
-    let fee_msats = forward.fee_msat.unwrap().msat();
+    let (Some(out_msat), Some(fee_msat), Some(out_channel)) =
+        (forward.out_msat, forward.fee_msat, forward.out_channel)
+    else {
+        log::warn!(
+            "Skipping malformed settled forward with updated_index:{:?}: missing out_msat, fee_msat, or out_channel",
+            forward.updated_index
+        );
+        full_node_data.malformed_counts.forwards += 1;
+        return Ok(());
+    };
+    let out_msats = out_msat.msat();
+    let fee_msats = fee_msat.msat();
+    let eff_fee_ppm = match feeppm_effective_from_amts(in_msats, out_msats) {
+        Ok(ppm) => ppm,
+        Err(e) => {
+            log::warn!(
+                "Skipping malformed settled forward with updated_index:{:?}: {e}",
+                forward.updated_index
+            );
+            full_node_data.malformed_counts.forwards += 1;
+            return Ok(());
+        }
+    };
 
-    full_node_data.totals.forwards.count += 1;
-    accumulate_msat(&mut full_node_data.totals.forwards.amount_in_msat, in_msats);
+    accumulate_msat(&mut full_node_data.totals.forwards.amount_in_msat, in_msats)?;
     accumulate_msat(
         &mut full_node_data.totals.forwards.amount_out_msat,
         out_msats,
-    );
-    accumulate_msat(&mut full_node_data.totals.forwards.fees_msat, fee_msats);
+    )?;
+    accumulate_msat(&mut full_node_data.totals.forwards.fees_msat, fee_msats)?;
+    full_node_data.totals.forwards.count = full_node_data
+        .totals
+        .forwards
+        .count
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Forwards total count overflow"))?;
 
     let mut should_filter = false;
     if let Some(ff_msat) = config.forwards_filter_amt_msat {
@@ -335,17 +364,28 @@ fn process_forward(
     }
 
     if should_filter {
-        full_node_data.forwards_filter_stats.amt_sum_msat += in_msats;
-        full_node_data.forwards_filter_stats.fee_sum_msat += fee_msats;
-        full_node_data.forwards_filter_stats.count += 1;
-        return;
+        full_node_data.forwards_filter_stats.amt_sum_msat = full_node_data
+            .forwards_filter_stats
+            .amt_sum_msat
+            .checked_add(in_msats)
+            .ok_or_else(|| anyhow!("Filtered forwards amount sum overflow"))?;
+        full_node_data.forwards_filter_stats.fee_sum_msat = full_node_data
+            .forwards_filter_stats
+            .fee_sum_msat
+            .checked_add(fee_msats)
+            .ok_or_else(|| anyhow!("Filtered forwards fee sum overflow"))?;
+        full_node_data.forwards_filter_stats.count = full_node_data
+            .forwards_filter_stats
+            .count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Filtered forwards count overflow"))?;
+        return Ok(());
     }
 
     let Some((rows, row_cap)) = rows_target else {
-        return;
+        return Ok(());
     };
 
-    let out_channel = forward.out_channel.unwrap();
     let in_alias = scid_aliases
         .get(&forward.in_channel)
         .cloned()
@@ -368,13 +408,14 @@ fn process_forward(
         in_sats: rounded_div_u64(in_msats, 1_000),
         out_sats: rounded_div_u64(out_msats, 1_000),
         fee_sats: rounded_div_u64(fee_msats, 1_000),
-        eff_fee_ppm: feeppm_effective_from_amts(in_msats, out_msats),
+        eff_fee_ppm,
     };
 
     if row_cap > 0 && rows.len() == row_cap {
         rows.pop_front();
     }
     rows.push_back(item);
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -429,7 +470,9 @@ pub fn format_forwards(
     config.flow_style.apply(&mut fwtable);
 
     for (idx, col) in cols.iter().enumerate() {
-        if ForwardsColumns::NUMERICAL.contains(col) {
+        if ForwardsColumns::NUMERICAL.contains(col)
+            || ForwardsColumns::OPTIONAL_NUMERICAL.contains(col)
+        {
             fwtable.with(Modify::new(Columns::one(idx)).with(Alignment::right()));
         }
         match col {
@@ -478,16 +521,23 @@ pub fn format_forwards(
             full_node_data.totals.forwards.count,
             config.forwards,
             fmts.u64_to_sat_string(rounded_div_u64(forwards_amount_in_msat, 1000)),
-            fmts.u64_to_sat_string(rounded_div_u64(
-                full_node_data.totals.forwards.amount_out_msat.unwrap(),
-                1000,
-            )),
-            fmts.u64_to_sat_string(rounded_div_u64(
-                full_node_data.totals.forwards.fees_msat.unwrap(),
-                1000,
-            )),
+            full_node_data.totals.forwards.amount_out_msat.map_or_else(
+                || MISSING_VALUE.to_owned(),
+                |amt| fmts.u64_to_sat_string(rounded_div_u64(amt, 1000)),
+            ),
+            full_node_data.totals.forwards.fees_msat.map_or_else(
+                || MISSING_VALUE.to_owned(),
+                |fee| fmts.u64_to_sat_string(rounded_div_u64(fee, 1000)),
+            ),
         );
         fwtable.with(Panel::footer(forwards_totals));
+    }
+
+    if full_node_data.malformed_counts.forwards > 0 {
+        fwtable.with(Panel::footer(malformed_entries_footer(
+            full_node_data.malformed_counts.forwards,
+        )));
+        fwtable.with(Modify::new(Rows::last()).with(Alignment::left()));
     }
 
     write!(

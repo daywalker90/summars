@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Local, Timelike, Utc};
 use cln_plugin::{Error, Plugin};
 use cln_rpc::{
     ClnRpc,
@@ -162,7 +162,9 @@ impl LocaleFormatters {
                 self.datetime.insert(fmt)
             }
         };
-        let d = UNIX_EPOCH + Duration::from_secs(timestamp);
+        let d = UNIX_EPOCH
+            .checked_add(Duration::from_secs(timestamp))
+            .ok_or_else(|| anyhow!("Timestamp out of range: {timestamp}"))?;
         let datetime = chrono::DateTime::<Local>::from(d);
         let datetime_iso = icu_time::DateTime {
             date: icu_calendar::Date::try_new_gregorian(
@@ -318,13 +320,29 @@ pub async fn get_alias(
 #[allow(clippy::cast_precision_loss)]
 #[allow(clippy::cast_possible_truncation)]
 #[allow(clippy::cast_sign_loss)]
-pub fn feeppm_effective_from_amts(amount_msat_start: u64, amount_msat_end: u64) -> u32 {
-    assert!(
-        amount_msat_start >= amount_msat_end,
-        "CRITICAL ERROR: amount_msat_start should be greater than or equal to amount_msat_end"
-    );
-    ((amount_msat_start - amount_msat_end) as f64 / amount_msat_end as f64 * 1_000_000.0).ceil()
-        as u32
+pub fn feeppm_effective_from_amts(
+    amount_msat_start: u64,
+    amount_msat_end: u64,
+) -> Result<u32, Error> {
+    if amount_msat_end == 0 {
+        return Err(anyhow!(
+            "Forward out_msat is 0 (in_msat={amount_msat_start}), cannot compute effective fee ppm"
+        ));
+    }
+    let fee_msat = amount_msat_start
+        .checked_sub(amount_msat_end)
+        .ok_or_else(|| {
+            anyhow!(
+                "Forward in_msat ({amount_msat_start}) is smaller than out_msat ({amount_msat_end})"
+            )
+        })?;
+    let ppm = ((fee_msat as f64 / amount_msat_end as f64) * 1_000_000.0).ceil();
+    if !ppm.is_finite() || ppm < 0.0 || ppm > f64::from(u32::MAX) {
+        return Err(anyhow!(
+            "Forward effective fee ppm overflows u32 (in_msat={amount_msat_start}, out_msat={amount_msat_end})"
+        ));
+    }
+    Ok(ppm as u32)
 }
 
 pub fn replace_escaping_chars_owned(s: String) -> String {
@@ -445,12 +463,15 @@ pub const fn rounded_div_u64(dividend: u64, divisor: u64) -> u64 {
 }
 
 #[inline]
-pub fn accumulate_msat(slot: &mut Option<u64>, value: u64) {
+pub fn accumulate_msat(slot: &mut Option<u64>, value: u64) -> Result<(), Error> {
     if let Some(existing) = slot {
-        *existing += value;
+        *existing = existing
+            .checked_add(value)
+            .ok_or_else(|| anyhow!("msat total overflow: {existing} + {value}"))?;
     } else {
         *slot = Some(value);
     }
+    Ok(())
 }
 
 pub fn set_bits(hex: &str) -> Result<Vec<u16>, Error> {
@@ -700,6 +721,76 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+pub fn malformed_entries_footer(count: u64) -> String {
+    format!(
+        "\nSkipped {count} malformed {}. Check logs for details.",
+        if count == 1 { "entry" } else { "entries" }
+    )
+}
+
+#[test]
+fn test_malformed_entries_footer() {
+    assert_eq!(
+        malformed_entries_footer(1),
+        "\nSkipped 1 malformed entry. Check logs for details."
+    );
+    assert_eq!(
+        malformed_entries_footer(3),
+        "\nSkipped 3 malformed entries. Check logs for details."
+    );
+}
+
+pub fn cutoff_timestamp_from_hours(now_utc: u64, hours: u64, opt_name: &str) -> Result<u64, Error> {
+    let secs = hours
+        .checked_mul(60 * 60)
+        .ok_or_else(|| anyhow!("{opt_name} overflow: `{hours}` hours overflows seconds"))?;
+    now_utc.checked_sub(secs).ok_or_else(|| {
+        anyhow!("{opt_name} (`{hours}` hours) exceeds current Unix timestamp ({now_utc}s)")
+    })
+}
+
+pub fn current_cutoff_timestamp(hours: u64, opt_name: &str) -> Result<u64, Error> {
+    let now_utc = u64::try_from(Utc::now().timestamp())
+        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
+    cutoff_timestamp_from_hours(now_utc, hours, opt_name)
+}
+
+#[test]
+fn test_cutoff_timestamp_from_hours() {
+    assert_eq!(
+        cutoff_timestamp_from_hours(10_000, 1, "summars-forwards").unwrap(),
+        6_400
+    );
+    assert!(cutoff_timestamp_from_hours(1_000, 1, "summars-forwards").is_err());
+    assert!(cutoff_timestamp_from_hours(10_000, u64::MAX, "summars-forwards").is_err());
+}
+
+#[test]
+fn test_feeppm_and_timestamp_edge_cases() {
+    use std::str::FromStr;
+
+    assert_eq!(feeppm_effective_from_amts(10_005, 10_000).unwrap(), 500);
+    assert_eq!(feeppm_effective_from_amts(10_000, 10_000).unwrap(), 0);
+    assert!(feeppm_effective_from_amts(10_000, 0).is_err());
+    assert!(feeppm_effective_from_amts(9_000, 10_000).is_err());
+    assert!(feeppm_effective_from_amts(u64::MAX, 1).is_err());
+
+    let mut total = None;
+    accumulate_msat(&mut total, 1_000).unwrap();
+    accumulate_msat(&mut total, 2_500).unwrap();
+    assert_eq!(total, Some(3_500));
+    assert!(accumulate_msat(&mut total, u64::MAX).is_err());
+    assert_eq!(total, Some(3_500));
+
+    let locale = icu_locale::Locale::from_str("en-US").unwrap();
+    let mut fmts = LocaleFormatters::new(&locale).unwrap();
+    assert!(
+        fmts.timestamp_to_localized_datetime_string(u64::MAX)
+            .is_err()
+    );
+    assert_eq!(fmts.format_timestamp_or_error(u64::MAX), "ERROR");
 }
 
 #[test]

@@ -17,6 +17,7 @@ use cln_rpc::{
             GetinfoAddressType,
             GetinfoBindingType,
             GetinfoResponse,
+            ListfundsOutputs,
             ListfundsOutputsStatus,
             ListfundsResponse,
             ListpeerchannelsChannels,
@@ -76,6 +77,7 @@ use crate::{
         is_active_state,
         make_channel_flags,
         make_rpc_path,
+        malformed_entries_footer,
         perc_trunc_u64,
         rounded_div_u64,
     },
@@ -129,12 +131,9 @@ pub async fn summary(
     {
         if let Some(to_us) = channel.to_us_msat.map(|a| Amount::msat(&a)) {
             if let Some(total) = channel.total_msat.map(|a| Amount::msat(&a)) {
-                let to_them = total.checked_sub(to_us).ok_or_else(|| {
-                    anyhow!(
-                        "Channel with {} has to_us_msat ({to_us}) greater than total_msat ({total})",
-                        channel.peer_id
-                    )
-                })?;
+                let Some(to_them) = total.checked_sub(to_us) else {
+                    continue;
+                };
                 graph_max_chan_side_msat = graph_max_chan_side_msat.max(to_us).max(to_them);
             } else {
                 graph_max_chan_side_msat = graph_max_chan_side_msat.max(to_us);
@@ -312,18 +311,10 @@ fn invoices_to_json_value(invoices: Vec<Invoices>) -> Value {
     Value::Array(arr)
 }
 
-fn node_data_to_output(
-    now: Instant,
-    config: &Config,
-    node_data: &mut FullNodeData,
-    getinfo: &GetinfoResponse,
-    funds: &ListfundsResponse,
-) -> Result<serde_json::Value, Error> {
-    let addr_str = get_addrstr(getinfo);
-
+fn sum_confirmed_utxos(outputs: &[ListfundsOutputs]) -> Result<(usize, u64), Error> {
     let mut num_utxos: usize = 0;
     let mut utxo_amt: u64 = 0;
-    for utxo in &funds.outputs {
+    for utxo in outputs {
         if let ListfundsOutputsStatus::CONFIRMED = utxo.status {
             num_utxos = num_utxos
                 .checked_add(1)
@@ -333,6 +324,33 @@ fn node_data_to_output(
                 .ok_or_else(|| anyhow!("Confirmed UTXO amount sum overflow"))?;
         }
     }
+    Ok((num_utxos, utxo_amt))
+}
+
+fn accumulate_available_msat(
+    slot: &mut u64,
+    balance_msat: u64,
+    reserve_msat: u64,
+    label: &str,
+) -> Result<(), Error> {
+    if let Some(avail) = balance_msat.checked_sub(reserve_msat) {
+        *slot = slot
+            .checked_add(avail)
+            .ok_or_else(|| anyhow!("{label} capacity sum overflow: {slot} + {avail}"))?;
+    }
+    Ok(())
+}
+
+fn node_data_to_output(
+    now: Instant,
+    config: &Config,
+    node_data: &mut FullNodeData,
+    getinfo: &GetinfoResponse,
+    funds: &ListfundsResponse,
+) -> Result<serde_json::Value, Error> {
+    let addr_str = get_addrstr(getinfo);
+
+    let (num_utxos, utxo_amt) = sum_confirmed_utxos(&funds.outputs)?;
 
     let mut fmts = LocaleFormatters::new(&config.locale)?;
     let utxo_amount = format!("{} BTC", fmts.u64_to_btc_string(utxo_amt));
@@ -390,6 +408,13 @@ fn node_data_to_output(
                 } else {
                     "s"
                 }
+            )));
+            sumtable.with(Modify::new(Rows::last()).with(Alignment::left()));
+        }
+
+        if node_data.malformed_counts.channels > 0 {
+            sumtable.with(Panel::footer(malformed_entries_footer(
+                node_data.malformed_counts.channels,
             )));
             sumtable.with(Modify::new(Rows::last()).with(Alignment::left()));
         }
@@ -465,38 +490,24 @@ async fn build_channels_map(
             full_node_data.node_summary.filter_count += 1;
             continue;
         }
-        let alias = get_alias(rpc, plugin, chan.peer_id).await?;
-
         let to_us_msat = chan.to_us_msat.map(|a| Amount::msat(&a));
         let total_msat = chan.total_msat.map(|a| Amount::msat(&a));
-
-        if matches!(
-            chan.state,
-            ChannelState::CHANNELD_NORMAL | ChannelState::CHANNELD_AWAITING_SPLICE
-        ) {
-            if let (Some(to_us), Some(our_reserve)) =
-                (to_us_msat, chan.our_reserve_msat.map(|a| Amount::msat(&a)))
-            {
-                if our_reserve < to_us {
-                    full_node_data.node_summary.avail_out += to_us - our_reserve;
-                }
-            }
-            if let (Some(total), Some(to_us), Some(their_reserve)) = (
-                total_msat,
-                to_us_msat,
-                chan.their_reserve_msat.map(|a| Amount::msat(&a)),
-            ) {
-                let to_them_msat = total.checked_sub(to_us).ok_or_else(|| {
-                    anyhow!(
-                        "Channel with {} has to_us_msat ({to_us}) greater than total_msat ({total})",
+        let to_them_msat = match (total_msat, to_us_msat) {
+            (Some(total), Some(to_us)) => match total.checked_sub(to_us) {
+                Some(to_them) => Some(to_them),
+                None => {
+                    log::warn!(
+                        "Skipping malformed channel with {}: to_us_msat ({to_us}) greater than total_msat ({total})",
                         chan.peer_id
-                    )
-                })?;
-                if their_reserve < to_them_msat {
-                    full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
+                    );
+                    full_node_data.malformed_counts.channels += 1;
+                    continue;
                 }
-            }
-        }
+            },
+            _ => None,
+        };
+
+        let alias = get_alias(rpc, plugin, chan.peer_id).await?;
 
         let avail = plugin
             .state()
@@ -510,14 +521,49 @@ async fn build_channels_map(
             None => false,
         };
 
-        let summary = chan_to_summary(
+        let summary = match chan_to_summary(
             config,
             chan,
             alias,
             avail,
             full_node_data.graph_max_chan_side_msat,
             splicing,
-        )?;
+        ) {
+            Ok(summary) => summary,
+            Err(e) => {
+                log::warn!("Skipping malformed channel with {}: {e}", chan.peer_id);
+                full_node_data.malformed_counts.channels += 1;
+                continue;
+            }
+        };
+
+        if matches!(
+            chan.state,
+            ChannelState::CHANNELD_NORMAL | ChannelState::CHANNELD_AWAITING_SPLICE
+        ) {
+            if let (Some(to_us), Some(our_reserve)) =
+                (to_us_msat, chan.our_reserve_msat.map(|a| Amount::msat(&a)))
+            {
+                accumulate_available_msat(
+                    &mut full_node_data.node_summary.avail_out,
+                    to_us,
+                    our_reserve,
+                    "Available outbound",
+                )?;
+            }
+            if let (Some(to_them), Some(their_reserve)) = (
+                to_them_msat,
+                chan.their_reserve_msat.map(|a| Amount::msat(&a)),
+            ) {
+                accumulate_available_msat(
+                    &mut full_node_data.node_summary.avail_in,
+                    to_them,
+                    their_reserve,
+                    "Available inbound",
+                )?;
+            }
+        }
+
         channel_map.insert(id, summary);
 
         if is_active_state(chan) {
@@ -998,19 +1044,23 @@ async fn gather_closed_channels_data(
         let total_msat = channel.total_msat.msat();
         let final_to_us_msat = channel.final_to_us_msat.msat();
         if total_msat.checked_sub(final_to_us_msat).is_none() {
-            return Err(anyhow!(
-                "Closed channel {} has final_to_us_msat ({final_to_us_msat}) greater than total_msat ({total_msat})",
+            log::warn!(
+                "Skipping malformed closed channel {}: final_to_us_msat ({final_to_us_msat}) greater than total_msat ({total_msat})",
                 channel.channel_id
-            ));
+            );
+            full_node_data.malformed_counts.closed_channels += 1;
+            continue;
         }
         let total_sats = rounded_div_u64(total_msat, 1_000);
         let out_sats = rounded_div_u64(final_to_us_msat, 1_000);
-        let in_sats = total_sats.checked_sub(out_sats).ok_or_else(|| {
-            anyhow!(
-                "Closed channel {} has out_sats ({out_sats}) greater than total_sats ({total_sats})",
+        let Some(in_sats) = total_sats.checked_sub(out_sats) else {
+            log::warn!(
+                "Skipping malformed closed channel {}: out_sats ({out_sats}) greater than total_sats ({total_sats})",
                 channel.channel_id
-            )
-        })?;
+            );
+            full_node_data.malformed_counts.closed_channels += 1;
+            continue;
+        };
 
         let alias = if let Some(peer_id) = channel.peer_id {
             get_alias(rpc, &plugin, peer_id).await?
@@ -1117,6 +1167,13 @@ fn format_closed_channels(
     }
 
     closed_chans_table.with(Modify::new(Rows::first()).with(Alignment::center()));
+
+    if full_node_data.malformed_counts.closed_channels > 0 {
+        closed_chans_table.with(Panel::footer(malformed_entries_footer(
+            full_node_data.malformed_counts.closed_channels,
+        )));
+        closed_chans_table.with(Modify::new(Rows::last()).with(Alignment::left()));
+    }
 
     write!(
         out,
@@ -1345,5 +1402,64 @@ mod tests {
             { "type": "local socket", "socket": "/tmp/sock" }
         ]));
         assert_eq!(get_addrstr(&info_socket_only), "No addresses found!");
+    }
+
+    #[test]
+    fn test_chan_to_summary_errors_on_balance_exceeding_total() {
+        let config = Config::new();
+        let chan: ListpeerchannelsChannels = serde_json::from_value(json!({
+            "peer_id": "020000000000000000000000000000000000000000000000000000000000000001",
+            "peer_connected": true,
+            "state": "CHANNELD_NORMAL",
+            "opener": "local",
+            "features": [],
+            "to_us_msat": 2_000_000,
+            "total_msat": 1_000_000
+        }))
+        .unwrap();
+        assert!(
+            chan_to_summary(&config, &chan, "alice".to_owned(), None, 2_000_000, false).is_err()
+        );
+    }
+
+    #[test]
+    fn test_accumulate_available_msat_checked() {
+        let mut avail = 0_u64;
+        accumulate_available_msat(&mut avail, 10_000, 1_000, "Available outbound").unwrap();
+        assert_eq!(avail, 9_000);
+
+        // Balance at or below reserve contributes nothing without underflowing.
+        accumulate_available_msat(&mut avail, 1_000, 1_000, "Available outbound").unwrap();
+        accumulate_available_msat(&mut avail, 500, 1_000, "Available outbound").unwrap();
+        assert_eq!(avail, 9_000);
+
+        // Overflowing sum returns an explicit error.
+        assert!(accumulate_available_msat(&mut avail, u64::MAX, 0, "Available outbound").is_err());
+        assert_eq!(avail, 9_000);
+    }
+
+    #[test]
+    fn test_sum_confirmed_utxos_checked() {
+        let mk_output = |status: &str, amount_msat: u64| -> ListfundsOutputs {
+            serde_json::from_value(json!({
+                "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+                "output": 0,
+                "amount_msat": amount_msat,
+                "scriptpubkey": "00140000000000000000000000000000000000000000",
+                "status": status,
+                "reserved": false
+            }))
+            .unwrap()
+        };
+
+        let outputs = vec![
+            mk_output("confirmed", 10_000),
+            mk_output("unconfirmed", 99_999),
+            mk_output("confirmed", 25_000),
+        ];
+        assert_eq!(sum_confirmed_utxos(&outputs).unwrap(), (2, 35_000));
+
+        let overflowing = vec![mk_output("confirmed", u64::MAX), mk_output("confirmed", 1)];
+        assert!(sum_confirmed_utxos(&overflowing).is_err());
     }
 }
