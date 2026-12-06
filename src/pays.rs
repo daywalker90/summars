@@ -5,7 +5,6 @@ use std::{
 };
 
 use anyhow::{Error, anyhow};
-use chrono::Utc;
 use cln_plugin::Plugin;
 use cln_rpc::{
     ClnRpc,
@@ -45,6 +44,7 @@ use crate::{
         MISSING_VALUE,
         NO_ALIAS_SET,
         NODE_GOSSIP_MISS,
+        Opt,
         PAGE_SIZE,
         Pays,
         PaysColumns,
@@ -57,9 +57,11 @@ use crate::{
         accumulate_msat,
         apply_cell_width_fast,
         apply_column_width,
+        current_cutoff_timestamp,
         find_cutoff_index,
         get_alias,
         hex_encode,
+        malformed_entries_footer,
         replace_escaping_chars_owned,
         rounded_div_u64,
     },
@@ -90,18 +92,7 @@ pub async fn gather_pays_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = u64::try_from(Utc::now().timestamp())
-        .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
-    let config_pays_sec = config
-        .pays
-        .checked_mul(60 * 60)
-        .ok_or_else(|| anyhow!("summars-pays overflow: `{}` hours", config.pays))?;
-    let cutoff_timestamp = now_utc.checked_sub(config_pays_sec).ok_or_else(|| {
-        anyhow!(
-            "summars-pays (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
-            config.pays
-        )
-    })?;
+    let cutoff_timestamp = current_cutoff_timestamp(config.pays, Opt::Pays.as_key())?;
     let description_wanted = config.pays_columns.contains(&PaysColumns::description) || config.json;
     let preimage_wanted = config.pays_columns.contains(&PaysColumns::preimage) || config.json;
 
@@ -312,24 +303,29 @@ async fn process_pay(
         amt_sent.msat()
     } else {
         log::warn!(
-            "Completed pay with payment_hash {} has no amount_sent_msat",
+            "Skipping malformed completed pay {}: missing amount_sent_msat",
             pay.payment_hash
         );
+        full_node_data.malformed_counts.pays += 1;
         return Ok(());
     };
 
     let is_self_pay = pay.destination == Some(full_node_data.my_pubkey);
     let msats_requested = pay.amount_msat.map(|a| Amount::msat(&a));
-    let fee_msat = msats_requested
-        .map(|amt| {
-            msats_sent.checked_sub(amt).ok_or_else(|| {
-                anyhow!(
-                    "Completed pay {} has amount_sent_msat ({msats_sent}) smaller than amount_msat ({amt})",
+    let fee_msat = match msats_requested {
+        Some(amt) => match msats_sent.checked_sub(amt) {
+            Some(fee) => Some(fee),
+            None => {
+                log::warn!(
+                    "Skipping malformed completed pay {}: amount_sent_msat ({msats_sent}) smaller than amount_msat ({amt})",
                     pay.payment_hash
-                )
-            })
-        })
-        .transpose()?;
+                );
+                full_node_data.malformed_counts.pays += 1;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
 
     accumulate_totals(
         is_self_pay,
@@ -337,14 +333,24 @@ async fn process_pay(
         full_node_data,
         msats_requested,
         msats_sent,
-    );
+    )?;
 
     if is_self_pay {
-        full_node_data.totals.pays.self_count += 1;
+        full_node_data.totals.pays.self_count = full_node_data
+            .totals
+            .pays
+            .self_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Self-pays total count overflow"))?;
         return Ok(());
     }
 
-    full_node_data.totals.pays.count += 1;
+    full_node_data.totals.pays.count = full_node_data
+        .totals
+        .pays
+        .count
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Pays total count overflow"))?;
 
     let Some((rows, row_cap)) = rows_target else {
         return Ok(());
@@ -433,30 +439,31 @@ fn accumulate_totals(
     full_node_data: &mut FullNodeData,
     amount_msat: Option<u64>,
     amount_sent_msat: u64,
-) {
+) -> Result<(), Error> {
     if is_self_pay {
         if let Some(fee) = fee_msat {
-            accumulate_msat(&mut full_node_data.totals.pays.self_fees_msat, fee);
+            accumulate_msat(&mut full_node_data.totals.pays.self_fees_msat, fee)?;
         }
         if let Some(amt) = amount_msat {
-            accumulate_msat(&mut full_node_data.totals.pays.self_amount_msat, amt);
+            accumulate_msat(&mut full_node_data.totals.pays.self_amount_msat, amt)?;
         }
         accumulate_msat(
             &mut full_node_data.totals.pays.self_amount_sent_msat,
             amount_sent_msat,
-        );
+        )?;
     } else {
         if let Some(fee) = fee_msat {
-            accumulate_msat(&mut full_node_data.totals.pays.fees_msat, fee);
+            accumulate_msat(&mut full_node_data.totals.pays.fees_msat, fee)?;
         }
         if let Some(amt) = amount_msat {
-            accumulate_msat(&mut full_node_data.totals.pays.amount_msat, amt);
+            accumulate_msat(&mut full_node_data.totals.pays.amount_msat, amt)?;
         }
         accumulate_msat(
             &mut full_node_data.totals.pays.amount_sent_msat,
             amount_sent_msat,
-        );
+        )?;
     }
+    Ok(())
 }
 
 async fn extract_pay_descriptions(
@@ -480,7 +487,7 @@ async fn extract_pay_descriptions(
                 pay.description = Some(decoded_invoice.description().to_string());
             }
             DescriptionStatus::Bolt12 => {
-                pay.description = rpc
+                match rpc
                     .call_typed(&DecodeRequest {
                         string: pay
                             .description
@@ -488,8 +495,16 @@ async fn extract_pay_descriptions(
                             .ok_or_else(|| anyhow!("expected bolt12 string to decode"))?
                             .to_owned(),
                     })
-                    .await?
-                    .offer_description;
+                    .await
+                {
+                    Ok(decoded) => {
+                        pay.description = decoded.offer_description;
+                    }
+                    Err(e) => {
+                        log::warn!("Could not decode bolt12 for pay {}: {e}", pay.payment_hash);
+                        pay.description = None;
+                    }
+                }
             }
         }
     }
@@ -634,6 +649,13 @@ pub fn format_pays(
 
     if !pays_totals.is_empty() {
         paystable.with(Panel::footer(pays_totals));
+    }
+
+    if full_node_data.malformed_counts.pays > 0 {
+        paystable.with(Panel::footer(malformed_entries_footer(
+            full_node_data.malformed_counts.pays,
+        )));
+        paystable.with(Modify::new(Rows::last()).with(Alignment::left()));
     }
 
     write!(

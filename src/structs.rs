@@ -317,6 +317,15 @@ impl Default for HoldInvoicePageHelper {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MalformedCounts {
+    pub channels: u64,
+    pub closed_channels: u64,
+    pub forwards: u64,
+    pub pays: u64,
+    pub invoices: u64,
+}
+
 #[derive(Debug)]
 pub struct FullNodeData {
     pub node_summary: NodeSummary,
@@ -328,6 +337,7 @@ pub struct FullNodeData {
     pub invoices: Vec<Invoices>,
     pub invoices_filter_stats: InvoicesFilterStats,
     pub totals: Totals,
+    pub malformed_counts: MalformedCounts,
     pub graph_max_chan_side_msat: u64,
     pub my_pubkey: PublicKey,
 }
@@ -343,6 +353,7 @@ impl FullNodeData {
             invoices: Vec::new(),
             invoices_filter_stats: InvoicesFilterStats::default(),
             totals: Totals::default(),
+            malformed_counts: MalformedCounts::default(),
             graph_max_chan_side_msat,
             my_pubkey,
         }

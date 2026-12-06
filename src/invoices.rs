@@ -4,9 +4,7 @@ use std::fmt::Write;
 #[cfg(feature = "hold")]
 use std::str::FromStr;
 
-use anyhow::Error;
-#[cfg(feature = "hold")]
-use anyhow::anyhow;
+use anyhow::{Error, anyhow};
 use chrono::Utc;
 use cln_plugin::Plugin;
 use cln_rpc::{
@@ -53,6 +51,7 @@ use crate::{
         Invoices,
         InvoicesColumns,
         MISSING_VALUE,
+        Opt,
         PAGE_SIZE,
         PluginState,
         TableColumn,
@@ -62,7 +61,9 @@ use crate::{
         accumulate_msat,
         apply_cell_width_fast,
         apply_column_width,
+        cutoff_timestamp_from_hours,
         hex_encode,
+        malformed_entries_footer,
         replace_escaping_chars_owned,
         rounded_div_u64,
     },
@@ -74,6 +75,15 @@ struct InvoicesAccumulator {
     invoices_rows: Vec<Invoices>,
 }
 
+#[cfg(feature = "hold")]
+#[derive(Default)]
+struct HoldInvoicesResult {
+    invoices: BTreeMap<i64, Invoices>,
+    totals: InvoicesTotals,
+    filter_stats: InvoicesFilterStats,
+    malformed_count: u64,
+}
+
 pub async fn gather_invoices_data(
     #[cfg_attr(not(feature = "hold"), allow(unused_variables))] plugin: Plugin<PluginState>,
     rpc: &mut ClnRpc,
@@ -83,16 +93,8 @@ pub async fn gather_invoices_data(
 ) -> Result<(), Error> {
     let now_utc = u64::try_from(Utc::now().timestamp())
         .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
-    let config_invoices_sec = config
-        .invoices
-        .checked_mul(60 * 60)
-        .ok_or_else(|| anyhow!("summars-invoices overflow: `{}` hours", config.invoices))?;
-    let cutoff_timestamp = now_utc.checked_sub(config_invoices_sec).ok_or_else(|| {
-        anyhow!(
-            "summars-invoices (`{}` hours) exceeds current Unix timestamp ({now_utc}s)",
-            config.invoices
-        )
-    })?;
+    let cutoff_timestamp =
+        cutoff_timestamp_from_hours(now_utc, config.invoices, Opt::Invoices.as_key())?;
 
     let mut invoices_acc = InvoicesAccumulator {
         oldest_updated: now_utc,
@@ -109,17 +111,36 @@ pub async fn gather_invoices_data(
             process_invoice_batches(now, &mut invoices_acc, config, rpc, full_node_data),
             process_hold_invoices(&plugin, now, cutoff_timestamp, config),
         )?;
-        let (hold_map, hold_totals, hold_filter) = hold_res;
-        full_node_data.totals.invoices.count += hold_totals.count;
-        if let Some(amt) = hold_totals.amount_received_msat {
+        full_node_data.totals.invoices.count = full_node_data
+            .totals
+            .invoices
+            .count
+            .checked_add(hold_res.totals.count)
+            .ok_or_else(|| anyhow!("Invoice total count overflow"))?;
+        if let Some(amt) = hold_res.totals.amount_received_msat {
             accumulate_msat(
                 &mut full_node_data.totals.invoices.amount_received_msat,
                 amt,
-            );
+            )?;
         }
-        full_node_data.invoices_filter_stats.filter_count += hold_filter.filter_count;
-        full_node_data.invoices_filter_stats.filter_amt_sum_msat += hold_filter.filter_amt_sum_msat;
-        invoices_acc.invoices_rows.extend(hold_map.into_values());
+        full_node_data.invoices_filter_stats.filter_count = full_node_data
+            .invoices_filter_stats
+            .filter_count
+            .checked_add(hold_res.filter_stats.filter_count)
+            .ok_or_else(|| anyhow!("Filtered invoice count overflow"))?;
+        full_node_data.invoices_filter_stats.filter_amt_sum_msat = full_node_data
+            .invoices_filter_stats
+            .filter_amt_sum_msat
+            .checked_add(hold_res.filter_stats.filter_amt_sum_msat)
+            .ok_or_else(|| anyhow!("Filtered invoice amount sum overflow"))?;
+        full_node_data.malformed_counts.invoices = full_node_data
+            .malformed_counts
+            .invoices
+            .checked_add(hold_res.malformed_count)
+            .ok_or_else(|| anyhow!("Malformed invoice count overflow"))?;
+        invoices_acc
+            .invoices_rows
+            .extend(hold_res.invoices.into_values());
     } else {
         process_invoice_batches(now, &mut invoices_acc, config, rpc, full_node_data).await?;
     }
@@ -234,7 +255,7 @@ async fn process_invoice_batches(
                 desc_wanted,
                 full_node_data,
                 config,
-            );
+            )?;
 
             if any_in_range {
                 saw_in_range = true;
@@ -285,7 +306,7 @@ async fn process_hold_invoices(
     now: Instant,
     cutoff_timestamp: u64,
     config: &Config,
-) -> Result<(BTreeMap<i64, Invoices>, InvoicesTotals, InvoicesFilterStats), Error> {
+) -> Result<HoldInvoicesResult, Error> {
     let Some(mut hold_client) = plugin.state().hold_client.lock().clone() else {
         return Err(anyhow!("hold client vanished"));
     };
@@ -308,9 +329,7 @@ async fn process_hold_invoices(
     let mut current_index = index_helper.first_index;
     let mut new_first_index = i64::MAX;
     let mut loop_count = 0;
-    let mut holdinvoices_map = BTreeMap::new();
-    let mut totals = InvoicesTotals::default();
-    let mut filter_stats = InvoicesFilterStats::default();
+    let mut res = HoldInvoicesResult::default();
 
     loop {
         loop_count += 1;
@@ -331,76 +350,14 @@ async fn process_hold_invoices(
         let last_len = holdinvoices.len();
         current_index = holdinvoices.last().unwrap().id + 1;
 
-        for invoice in holdinvoices {
-            if invoice.state() == InvoiceState::Cancelled {
-                continue;
-            }
-            if invoice.state() != InvoiceState::Paid {
-                if invoice.id < new_first_index {
-                    new_first_index = invoice.id;
-                }
-                continue;
-            }
-
-            let Some(inv_paid_at) = invoice.settled_at else {
-                log::warn!(
-                    "Skipping malformed paid hold invoice {}: missing settled_at",
-                    invoice.id
-                );
-                continue;
-            };
-
-            if inv_paid_at >= cutoff_timestamp {
-                let msats_received = match sum_paid_hold_htlcs_msat(invoice.id, &invoice.htlcs) {
-                    Ok(msats) => msats,
-                    Err(e) => {
-                        log::warn!("Skipping malformed hold invoice {}: {e}", invoice.id);
-                        continue;
-                    }
-                };
-                totals.count += 1;
-
-                if invoice.id < new_first_index {
-                    new_first_index = invoice.id;
-                }
-                accumulate_msat(&mut totals.amount_received_msat, msats_received);
-
-                if let Some(if_amt) = config.invoices_filter_amt_msat {
-                    if msats_received <= if_amt {
-                        filter_stats.filter_count += 1;
-                        filter_stats.filter_amt_sum_msat += msats_received;
-
-                        continue;
-                    }
-                }
-
-                // Save the bolt11 in the description field and only decode the description after
-                // limit is applied
-                let description = if description_wanted {
-                    Some(invoice.invoice)
-                } else {
-                    None
-                };
-
-                holdinvoices_map.insert(
-                    invoice.id,
-                    Invoices {
-                        paid_at: inv_paid_at,
-                        label: "holdinvoice".to_owned(),
-                        msats_received,
-                        sats_received: rounded_div_u64(msats_received, 1_000),
-                        description,
-                        payment_hash: hex_encode(&invoice.payment_hash),
-                        preimage: invoice
-                            .preimage
-                            .as_deref()
-                            .map(hex_encode)
-                            .unwrap_or_default(),
-                        is_hold: true,
-                    },
-                );
-            }
-        }
+        process_hold_invoice_batch(
+            holdinvoices,
+            cutoff_timestamp,
+            description_wanted,
+            config,
+            &mut new_first_index,
+            &mut res,
+        )?;
 
         if last_len < usize::try_from(PAGE_SIZE)? {
             break;
@@ -421,7 +378,103 @@ async fn process_hold_invoices(
     );
 
     *plugin.state().hold_pagination_helper.lock() = index_helper;
-    Ok((holdinvoices_map, totals, filter_stats))
+    Ok(res)
+}
+
+#[cfg(feature = "hold")]
+fn process_hold_invoice_batch(
+    holdinvoices: Vec<crate::hold::Invoice>,
+    cutoff_timestamp: u64,
+    description_wanted: bool,
+    config: &Config,
+    new_first_index: &mut i64,
+    res: &mut HoldInvoicesResult,
+) -> Result<(), Error> {
+    for invoice in holdinvoices {
+        if invoice.state() == InvoiceState::Cancelled {
+            continue;
+        }
+        if invoice.state() != InvoiceState::Paid {
+            if invoice.id < *new_first_index {
+                *new_first_index = invoice.id;
+            }
+            continue;
+        }
+
+        let Some(inv_paid_at) = invoice.settled_at else {
+            log::warn!(
+                "Skipping malformed paid hold invoice {}: missing settled_at",
+                invoice.id
+            );
+            res.malformed_count += 1;
+            continue;
+        };
+
+        if inv_paid_at >= cutoff_timestamp {
+            if invoice.id < *new_first_index {
+                *new_first_index = invoice.id;
+            }
+
+            let msats_received = match sum_paid_hold_htlcs_msat(invoice.id, &invoice.htlcs) {
+                Ok(msats) => msats,
+                Err(e) => {
+                    log::warn!("Skipping malformed hold invoice {}: {e}", invoice.id);
+                    res.malformed_count += 1;
+                    continue;
+                }
+            };
+            accumulate_msat(&mut res.totals.amount_received_msat, msats_received)?;
+            res.totals.count = res
+                .totals
+                .count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Hold invoice total count overflow"))?;
+
+            if let Some(if_amt) = config.invoices_filter_amt_msat {
+                if msats_received <= if_amt {
+                    res.filter_stats.filter_amt_sum_msat = res
+                        .filter_stats
+                        .filter_amt_sum_msat
+                        .checked_add(msats_received)
+                        .ok_or_else(|| anyhow!("Filtered hold invoice amount sum overflow"))?;
+                    res.filter_stats.filter_count = res
+                        .filter_stats
+                        .filter_count
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("Filtered hold invoice count overflow"))?;
+
+                    continue;
+                }
+            }
+
+            // Save the bolt11 in the description field and only decode the description after
+            // limit is applied
+            let description = if description_wanted {
+                Some(invoice.invoice)
+            } else {
+                None
+            };
+
+            res.invoices.insert(
+                invoice.id,
+                Invoices {
+                    paid_at: inv_paid_at,
+                    label: "holdinvoice".to_owned(),
+                    msats_received,
+                    sats_received: rounded_div_u64(msats_received, 1_000),
+                    description,
+                    payment_hash: hex_encode(&invoice.payment_hash),
+                    preimage: invoice
+                        .preimage
+                        .as_deref()
+                        .map(hex_encode)
+                        .unwrap_or_default(),
+                    is_hold: true,
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "hold")]
@@ -471,6 +524,70 @@ mod hold_tests {
         ];
         assert!(sum_paid_hold_htlcs_msat(2, &overflowing).is_err());
     }
+
+    fn dummy_hold_invoice(
+        id: i64,
+        state: InvoiceState,
+        settled_at: Option<u64>,
+        htlcs: Vec<crate::hold::Htlc>,
+    ) -> crate::hold::Invoice {
+        crate::hold::Invoice {
+            id,
+            payment_hash: vec![0xaa; 32],
+            preimage: Some(vec![0xbb; 32]),
+            invoice: String::new(),
+            state: state as i32,
+            created_at: 1_000,
+            settled_at,
+            htlcs,
+            min_cltv_expiry: None,
+        }
+    }
+
+    #[test]
+    fn test_process_hold_invoice_batch_skips_malformed() {
+        let config = Config::new();
+        let batch = vec![
+            // Cancelled and unpaid hold invoices are ignored without counting as malformed.
+            dummy_hold_invoice(1, InvoiceState::Cancelled, None, vec![]),
+            dummy_hold_invoice(2, InvoiceState::Unpaid, None, vec![]),
+            // Paid hold invoice missing settled_at is malformed and skipped.
+            dummy_hold_invoice(
+                3,
+                InvoiceState::Paid,
+                None,
+                vec![dummy_htlc(InvoiceState::Paid, 1_000)],
+            ),
+            // Paid hold invoice with overflowing HTLC sum is malformed and must not poison batch.
+            dummy_hold_invoice(
+                4,
+                InvoiceState::Paid,
+                Some(2_000),
+                vec![
+                    dummy_htlc(InvoiceState::Paid, u64::MAX),
+                    dummy_htlc(InvoiceState::Paid, 1),
+                ],
+            ),
+            // Valid paid hold invoice after malformed entries is still processed.
+            dummy_hold_invoice(
+                5,
+                InvoiceState::Paid,
+                Some(2_100),
+                vec![dummy_htlc(InvoiceState::Paid, 5_000)],
+            ),
+        ];
+        let mut new_first_index = i64::MAX;
+        let mut res = HoldInvoicesResult::default();
+        process_hold_invoice_batch(batch, 1_500, false, &config, &mut new_first_index, &mut res)
+            .unwrap();
+
+        assert_eq!(res.malformed_count, 2);
+        assert_eq!(res.totals.count, 1);
+        assert_eq!(res.totals.amount_received_msat, Some(5_000));
+        assert_eq!(res.invoices.len(), 1);
+        assert!(res.invoices.contains_key(&5));
+        assert_eq!(new_first_index, 2);
+    }
 }
 
 #[cfg(feature = "hold")]
@@ -519,7 +636,7 @@ fn build_invoices_table(
     desc_wanted: bool,
     full_node_data: &mut FullNodeData,
     config: &Config,
-) -> (usize, u64, bool) {
+) -> Result<(usize, u64, bool), Error> {
     let batch_len = invoices.len();
     let mut last_idx = 0;
     let mut any_in_range = false;
@@ -538,25 +655,50 @@ fn build_invoices_table(
             continue;
         }
         let Some(inv_paid_at) = invoice.paid_at else {
+            log::warn!(
+                "Skipping malformed paid invoice `{}`: missing paid_at",
+                invoice.label
+            );
+            full_node_data.malformed_counts.invoices += 1;
             continue;
         };
         if inv_paid_at <= invoices_acc.oldest_updated {
             invoices_acc.oldest_updated = inv_paid_at;
         }
         if inv_paid_at >= invoices_acc.cutoff_timestamp {
-            full_node_data.totals.invoices.count += 1;
-
-            let msats_received = Amount::msat(&invoice.amount_received_msat.unwrap());
+            let Some(amount_received_msat) = invoice.amount_received_msat else {
+                log::warn!(
+                    "Skipping malformed paid invoice `{}`: missing amount_received_msat",
+                    invoice.label
+                );
+                full_node_data.malformed_counts.invoices += 1;
+                continue;
+            };
+            let msats_received = Amount::msat(&amount_received_msat);
 
             accumulate_msat(
                 &mut full_node_data.totals.invoices.amount_received_msat,
                 msats_received,
-            );
+            )?;
+            full_node_data.totals.invoices.count = full_node_data
+                .totals
+                .invoices
+                .count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Invoice total count overflow"))?;
 
             if let Some(if_amt) = config.invoices_filter_amt_msat {
                 if msats_received <= if_amt {
-                    full_node_data.invoices_filter_stats.filter_count += 1;
-                    full_node_data.invoices_filter_stats.filter_amt_sum_msat += msats_received;
+                    full_node_data.invoices_filter_stats.filter_amt_sum_msat = full_node_data
+                        .invoices_filter_stats
+                        .filter_amt_sum_msat
+                        .checked_add(msats_received)
+                        .ok_or_else(|| anyhow!("Filtered invoice amount sum overflow"))?;
+                    full_node_data.invoices_filter_stats.filter_count = full_node_data
+                        .invoices_filter_stats
+                        .filter_count
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("Filtered invoice count overflow"))?;
                     continue;
                 }
             }
@@ -595,7 +737,7 @@ fn build_invoices_table(
             });
         }
     }
-    (batch_len, last_idx, any_in_range)
+    Ok((batch_len, last_idx, any_in_range))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -700,6 +842,13 @@ pub fn format_invoices(
         invoicestable.with(Panel::footer(invoices_total));
     }
 
+    if full_node_data.malformed_counts.invoices > 0 {
+        invoicestable.with(Panel::footer(malformed_entries_footer(
+            full_node_data.malformed_counts.invoices,
+        )));
+        invoicestable.with(Modify::new(Rows::last()).with(Alignment::left()));
+    }
+
     write!(
         out,
         "\n\ninvoices (last {}h, limit: {}):\n",
@@ -713,4 +862,94 @@ pub fn format_invoices(
     writeln!(out, "{invoicestable}")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use cln_rpc::primitives::PublicKey;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_build_invoices_table_skips_malformed_paid_invoices() {
+        let config = Config::new();
+        let pubkey = PublicKey::from_str(
+            "020000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let mut full_node_data = FullNodeData::new(pubkey, 0);
+        let mut acc = InvoicesAccumulator {
+            oldest_updated: 3_000,
+            cutoff_timestamp: 1_500,
+            invoices_rows: Vec::new(),
+        };
+
+        let invoices: Vec<ListinvoicesInvoices> = serde_json::from_value(json!([
+            {
+                "label": "unpaid-no-paid-at",
+                "payment_hash": "0000000000000000000000000000000000000000000000000000000000000001",
+                "status": "unpaid",
+                "expires_at": 4_000,
+                "created_index": 1,
+                "updated_index": 1
+            },
+            {
+                "label": "paid-no-paid-at",
+                "payment_hash": "0000000000000000000000000000000000000000000000000000000000000002",
+                "status": "paid",
+                "expires_at": 4_000,
+                "amount_received_msat": 1_000,
+                "created_index": 2,
+                "updated_index": 2
+            },
+            {
+                "label": "paid-no-amount",
+                "payment_hash": "0000000000000000000000000000000000000000000000000000000000000003",
+                "status": "paid",
+                "expires_at": 4_000,
+                "paid_at": 2_000,
+                "created_index": 3,
+                "updated_index": 3
+            },
+            {
+                "label": "paid-valid",
+                "payment_hash": "0000000000000000000000000000000000000000000000000000000000000004",
+                "status": "paid",
+                "expires_at": 4_000,
+                "paid_at": 2_100,
+                "amount_received_msat": 5_000,
+                "created_index": 4,
+                "updated_index": 4
+            }
+        ]))
+        .unwrap();
+
+        let (batch_len, last_idx, any_in_range) = build_invoices_table(
+            &mut acc,
+            invoices,
+            10,
+            false,
+            false,
+            false,
+            false,
+            &mut full_node_data,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(batch_len, 4);
+        assert_eq!(last_idx, 4);
+        assert!(any_in_range);
+        assert_eq!(full_node_data.malformed_counts.invoices, 2);
+        assert_eq!(full_node_data.totals.invoices.count, 1);
+        assert_eq!(
+            full_node_data.totals.invoices.amount_received_msat,
+            Some(5_000)
+        );
+        assert_eq!(acc.invoices_rows.len(), 1);
+        assert_eq!(acc.invoices_rows[0].label, "paid-valid");
+    }
 }
