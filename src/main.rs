@@ -401,7 +401,7 @@ async fn main() -> Result<(), anyhow::Error> {
             });
             plugin.join().await
         }
-        _ => Err(anyhow!("Error starting the plugin!")),
+        Err(e) => Err(anyhow!("Error starting the plugin: {e}")),
     }
 }
 
@@ -446,10 +446,7 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
 
     let cert_dir = PathBuf::from_str(&plugin.configuration().lightning_dir)?.join("hold");
 
-    log::debug!(
-        "Searching {} for hold plugin certs",
-        cert_dir.to_str().unwrap()
-    );
+    log::debug!("Searching {} for hold plugin certs", cert_dir.display());
 
     let mut retries = 10;
 
@@ -461,8 +458,8 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
         retries -= 1;
         if retries < 0 {
             return Err(anyhow!(
-                "Could not find hold plugin certs in {:?}",
-                cert_dir.to_str()
+                "Could not find hold plugin certs in {}",
+                cert_dir.display()
             ));
         }
 
