@@ -545,6 +545,152 @@ pub fn make_rpc_path(plugin: &Plugin<PluginState>) -> PathBuf {
     Path::new(&plugin.configuration().lightning_dir).join(plugin.configuration().rpc_file)
 }
 
+pub trait CutoffProbe {
+    fn probe_first(
+        &mut self,
+        start: u64,
+    ) -> impl std::future::Future<Output = Result<Option<(u64, Option<u64>)>, Error>>;
+}
+
+/// Locate the earliest `updated_index < tail_start` whose entry is near or at
+/// `cutoff_timestamp`, skipping arbitrary non-matching gaps via exponential
+/// backward probing + binary search (`limit = 1`).
+pub async fn find_cutoff_index<P: CutoffProbe>(
+    probe: &mut P,
+    tail_start: u64,
+    cutoff_timestamp: u64,
+    page_size: u64,
+    rpc_calls: &mut usize,
+) -> Result<Option<u64>, Error> {
+    let mut hi_in = tail_start;
+    let mut earliest_in_window: Option<u64> = None;
+    let mut step: u64 = page_size * 2;
+    let mut probe_base = tail_start;
+
+    let mut lo_old = loop {
+        let probe_idx = probe_base.saturating_sub(step).max(1);
+        *rpc_calls += 1;
+        let first = probe.probe_first(probe_idx).await?;
+
+        match first {
+            None => {
+                hi_in = probe_idx;
+                if probe_idx == 1 {
+                    return Ok(earliest_in_window);
+                }
+                probe_base = probe_idx;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, _)) if idx >= hi_in => {
+                hi_in = probe_idx;
+                if probe_idx == 1 {
+                    return Ok(earliest_in_window);
+                }
+                probe_base = probe_idx;
+                step = step.saturating_mul(2);
+            }
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => {
+                break idx;
+            }
+            Some((idx, _)) => {
+                earliest_in_window = Some(idx);
+                hi_in = idx;
+                if probe_idx == 1 {
+                    return Ok(earliest_in_window);
+                }
+                probe_base = probe_idx;
+                step = step.saturating_mul(2);
+            }
+        }
+    };
+
+    while hi_in.saturating_sub(lo_old) > page_size {
+        let mid = lo_old + (hi_in - lo_old) / 2;
+        *rpc_calls += 1;
+        let first = probe.probe_first(mid).await?;
+
+        match first {
+            None => hi_in = mid,
+            Some((idx, _)) if idx >= hi_in => hi_in = mid,
+            Some((idx, Some(ts))) if ts < cutoff_timestamp => lo_old = idx,
+            Some((idx, _)) => hi_in = idx,
+        }
+    }
+
+    Ok(Some(lo_old + 1))
+}
+
+#[cfg(test)]
+mod cutoff_tests {
+    use super::*;
+
+    struct MockProbe {
+        entries: Vec<(u64, Option<u64>)>,
+    }
+
+    impl CutoffProbe for MockProbe {
+        async fn probe_first(&mut self, start: u64) -> Result<Option<(u64, Option<u64>)>, Error> {
+            Ok(self.entries.iter().copied().find(|(idx, _)| *idx >= start))
+        }
+    }
+
+    #[test]
+    fn test_find_cutoff_index_preserves_earliest_in_window_without_old_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Regression: earliest in-window entry is at 9500 (< tail_start=10000),
+            // with no older entries before it. Subsequent backward probes return 9500 >= hi_in
+            // and previously returned Ok(None), dropping [9500..10000).
+            let mut probe = MockProbe {
+                entries: vec![(9500, Some(600)), (9800, Some(650)), (10050, Some(700))],
+            };
+            let mut calls = 0;
+            let res = find_cutoff_index(&mut probe, 10_000, 500, 1000, &mut calls)
+                .await
+                .unwrap();
+            assert_eq!(res, Some(9500));
+
+            // Gap between earliest in-window entry (4500) and tail_start (10000).
+            let mut probe = MockProbe {
+                entries: vec![(4500, Some(600)), (10050, Some(700))],
+            };
+            let mut calls = 0;
+            let res = find_cutoff_index(&mut probe, 10_000, 500, 1000, &mut calls)
+                .await
+                .unwrap();
+            assert_eq!(res, Some(4500));
+
+            // No entries before tail_start at all.
+            let mut probe = MockProbe {
+                entries: vec![(10050, Some(700))],
+            };
+            let mut calls = 0;
+            let res = find_cutoff_index(&mut probe, 10_000, 500, 1000, &mut calls)
+                .await
+                .unwrap();
+            assert_eq!(res, None);
+
+            // Mixed old and in-window entries with large gaps.
+            let mut probe = MockProbe {
+                entries: vec![
+                    (100, Some(400)),
+                    (2500, Some(450)),
+                    (3000, Some(500)),
+                    (9500, Some(600)),
+                ],
+            };
+            let mut calls = 0;
+            let res = find_cutoff_index(&mut probe, 10_000, 500, 1000, &mut calls)
+                .await
+                .unwrap();
+            let start = res.unwrap();
+            assert!(start > 2500 && start <= 3000, "unexpected start={start}");
+        });
+    }
+}
+
 pub fn format_host_port(host: &str, port: u16) -> String {
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]:{port}")
