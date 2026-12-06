@@ -1298,6 +1298,7 @@ mod tests {
             sats_received: 9,
             payment_hash: "dd".to_owned(),
             preimage: "ee".to_owned(),
+            is_hold: false,
         };
         let inv_no_desc = Invoices {
             paid_at: 301,
@@ -1307,6 +1308,7 @@ mod tests {
             sats_received: 8,
             payment_hash: "ff".to_owned(),
             preimage: String::new(),
+            is_hold: false,
         };
         let expected_inv = serde_json::to_value(vec![&inv_with_desc, &inv_no_desc]).unwrap();
         assert_eq!(

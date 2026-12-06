@@ -637,6 +637,9 @@ pub struct Invoices {
     pub sats_received: u64,
     pub payment_hash: String,
     pub preimage: String,
+    #[serde(skip_serializing)]
+    #[cfg_attr(not(feature = "hold"), allow(dead_code))]
+    pub is_hold: bool,
 }
 
 #[derive(

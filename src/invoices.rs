@@ -300,6 +300,11 @@ async fn process_hold_invoices(
 
     log::debug!("first_index: {}", index_helper.first_index);
 
+    let description_wanted = config
+        .invoices_columns
+        .contains(&InvoicesColumns::description)
+        || config.json;
+
     let mut current_index = index_helper.first_index;
     let mut new_first_index = i64::MAX;
     let mut loop_count = 0;
@@ -371,12 +376,16 @@ async fn process_hold_invoices(
 
                 // Save the bolt11 in the description field and only decode the description after
                 // limit is applied
-                let description = Some(invoice.invoice);
+                let description = if description_wanted {
+                    Some(invoice.invoice)
+                } else {
+                    None
+                };
 
                 holdinvoices_map.insert(
                     invoice.id,
                     Invoices {
-                        paid_at: invoice.settled_at.unwrap(),
+                        paid_at: inv_paid_at,
                         label: "holdinvoice".to_owned(),
                         msats_received,
                         sats_received: rounded_div_u64(msats_received, 1_000),
@@ -387,6 +396,7 @@ async fn process_hold_invoices(
                             .as_deref()
                             .map(hex_encode)
                             .unwrap_or_default(),
+                        is_hold: true,
                     },
                 );
             }
@@ -479,15 +489,13 @@ fn decode_holdinvoice_descriptions(
     }
 
     for invoice in &mut full_node_data.invoices {
-        if invoice.label == "holdinvoice" {
+        if invoice.is_hold {
             if let Some(description) = &invoice.description {
                 let decoded_invoice = match Bolt11Invoice::from_str(description) {
                     Ok(o) => o,
                     Err(e) => {
-                        log::warn!(
-                            "Could not decode bolt11 `{description}`, if this is NOT your one CLN \
-                    invoice with the label `holdinvoice`, please report this error: {e}"
-                        );
+                        log::warn!("Could not decode holdinvoice bolt11 `{description}`: {e}");
+                        invoice.description = None;
                         continue;
                     }
                 };
@@ -583,6 +591,7 @@ fn build_invoices_table(
                 },
                 payment_hash,
                 preimage,
+                is_hold: false,
             });
         }
     }
