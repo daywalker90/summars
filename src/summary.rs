@@ -979,12 +979,21 @@ async fn gather_closed_channels_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let closed_channels = rpc
+    let mut closed_channels = rpc
         .call_typed(&ListclosedchannelsRequest { id: None })
         .await?
         .closedchannels;
     log::debug!("Listclosedchannels. Total: {}ms", now.elapsed().as_millis());
 
+    closed_channels.sort_by_key(|cc| cc.last_stable_connection);
+
+    if closed_channels.len() > config.closed_channels {
+        closed_channels.drain(0..closed_channels.len() - config.closed_channels);
+    }
+
+    full_node_data
+        .closed_channels
+        .reserve(closed_channels.len());
     for channel in closed_channels {
         let total_msat = channel.total_msat.msat();
         let final_to_us_msat = channel.final_to_us_msat.msat();
@@ -1030,16 +1039,6 @@ async fn gather_closed_channels_data(
         "Closed channels loop. Total: {}ms",
         now.elapsed().as_millis()
     );
-
-    full_node_data
-        .closed_channels
-        .sort_by_key(|cc| cc.last_connect.unwrap_or(0));
-
-    if full_node_data.closed_channels.len() > config.closed_channels {
-        full_node_data
-            .closed_channels
-            .drain(0..full_node_data.closed_channels.len() - config.closed_channels);
-    }
 
     Ok(())
 }
