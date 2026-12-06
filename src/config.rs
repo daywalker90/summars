@@ -382,8 +382,14 @@ fn check_option(config: &mut Config, opt: Opt, value: &options::Value) -> Result
             }
         }
         Opt::RefreshAlias => {
-            config.refresh_alias =
-                options_value_to_u64(opt.as_key(), value.as_i64().unwrap(), 1, false)?;
+            let hours = options_value_to_u64(opt.as_key(), value.as_i64().unwrap(), 1, false)?;
+            if hours.checked_mul(60 * 60).is_none() {
+                return Err(anyhow!(
+                    "{} is too large: `{hours}` hours overflows seconds.",
+                    opt.as_key()
+                ));
+            }
+            config.refresh_alias = hours;
         }
         Opt::MaxAliasLength => {
             config.max_alias_length =
@@ -501,5 +507,19 @@ mod tests {
         assert!(validate_exclude_states_input("PUBLIC,PRIVATE").is_err());
         assert!(validate_exclude_states_input("ONLINE,OFFLINE").is_err());
         assert!(validate_exclude_states_input("NOT_A_STATE").is_err());
+    }
+
+    #[test]
+    fn test_refresh_alias_overflow_rejected() {
+        let mut config = Config::new();
+        assert!(
+            check_option(
+                &mut config,
+                Opt::RefreshAlias,
+                &options::Value::Integer(i64::MAX),
+            )
+            .is_err()
+        );
+        assert!(check_option(&mut config, Opt::RefreshAlias, &options::Value::Integer(24)).is_ok());
     }
 }

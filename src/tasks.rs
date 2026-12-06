@@ -54,19 +54,22 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
             nextvalue: 0,
         })
         .await?
-        .updated
-        .unwrap();
-    let listpays = rpc
-        .call_typed(&ListpaysRequest {
-            bolt11: None,
-            index: Some(ListpaysIndex::UPDATED),
-            limit: Some(u32::try_from(PAGE_SIZE)?),
-            payment_hash: None,
-            start: Some(current_index.saturating_sub(PAGE_SIZE - 1)),
-            status: Some(ListpaysStatus::COMPLETE),
-        })
-        .await?
-        .pays;
+        .updated;
+    let listpays = match current_index {
+        Some(idx) if idx > 0 => {
+            rpc.call_typed(&ListpaysRequest {
+                bolt11: None,
+                index: Some(ListpaysIndex::UPDATED),
+                limit: Some(u32::try_from(PAGE_SIZE)?),
+                payment_hash: None,
+                start: Some(idx.saturating_sub(PAGE_SIZE - 1).max(1)),
+                status: Some(ListpaysStatus::COMPLETE),
+            })
+            .await?
+            .pays
+        }
+        _ => Vec::new(),
+    };
 
     let peer_ids: HashSet<PublicKey> = listpeerchans
         .iter()
@@ -117,20 +120,7 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
 
     let alias_refresh_freq = plugin.state().config.lock().refresh_alias;
 
-    let next_sleep = if peer_count == 0 {
-        alias_refresh_freq * 60 * 60
-    } else {
-        let miss_perc = (miss_count as f64 / peer_count as f64) * 100.0;
-        if miss_perc <= 5.0 {
-            alias_refresh_freq * 60 * 60
-        } else if miss_perc <= 10.0 {
-            60 * 60
-        } else if miss_perc <= 25.0 {
-            10 * 60
-        } else {
-            60
-        }
-    };
+    let next_sleep = compute_alias_refresh_sleep(peer_count, miss_count, alias_refresh_freq)?;
 
     log::info!(
         "Alias map refresh done in: {}ms. {} node aliases cached. {} nodes missing from gossip. \
@@ -141,6 +131,32 @@ pub async fn refresh_alias(plugin: Plugin<PluginState>) -> Result<u64, Error> {
         next_sleep
     );
     Ok(next_sleep)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compute_alias_refresh_sleep(
+    peer_count: usize,
+    miss_count: usize,
+    alias_refresh_freq: u64,
+) -> Result<u64, Error> {
+    let normal_sleep = alias_refresh_freq
+        .checked_mul(60 * 60)
+        .ok_or_else(|| anyhow!("summars-refresh-alias overflow: {alias_refresh_freq} hours"))?;
+    let sleep = if peer_count == 0 {
+        normal_sleep
+    } else {
+        let miss_perc = (miss_count as f64 / peer_count as f64) * 100.0;
+        if miss_perc <= 5.0 {
+            normal_sleep
+        } else if miss_perc <= 10.0 {
+            60 * 60
+        } else if miss_perc <= 25.0 {
+            10 * 60
+        } else {
+            60
+        }
+    };
+    Ok(sleep)
 }
 
 pub async fn summars_refreshalias(
@@ -290,5 +306,15 @@ mod tests {
         update_peer_availability(&mut peers, peer, true, window, interval);
         assert_eq!(peers[&peer].count, 3);
         assert!((peers[&peer].avail - (2.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_compute_alias_refresh_sleep_checked() {
+        assert_eq!(compute_alias_refresh_sleep(0, 0, 24).unwrap(), 24 * 3600);
+        assert!(compute_alias_refresh_sleep(0, 0, i64::MAX as u64).is_err());
+        assert!(compute_alias_refresh_sleep(100, 5, i64::MAX as u64).is_err());
+        assert_eq!(compute_alias_refresh_sleep(100, 10, 24).unwrap(), 3600);
+        assert_eq!(compute_alias_refresh_sleep(100, 25, 24).unwrap(), 600);
+        assert_eq!(compute_alias_refresh_sleep(100, 50, 24).unwrap(), 60);
     }
 }
