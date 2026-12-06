@@ -355,11 +355,11 @@ macro_rules! impl_table_column {
         $enum_name:ty,
         env_var = $env_var:expr_2021,
         exclude_default = [$($exclude:ident),+ $(,)?],
-        numerical = [$($numerical:ident),+ $(,)?],
+        numerical = [$($numerical:ident),* $(,)?],
         optional_numerical = [$($optional_numerical:ident),* $(,)?],
     ) => {
         impl $crate::structs::TableColumn for $enum_name {
-            const NUMERICAL: &'static [Self] = &[$(Self::$numerical),+];
+            const NUMERICAL: &'static [Self] = &[$(Self::$numerical),*];
             const OPTIONAL_NUMERICAL: &'static [Self] = &[$(Self::$optional_numerical),*];
 
             fn default_columns() -> Vec<Self> {
@@ -430,8 +430,11 @@ pub const fn f64_to_u64_trunc(f: f64) -> u64 {
 
 #[allow(clippy::cast_precision_loss)]
 #[inline]
-pub const fn perc_trunc_u64(dividend: u64, divisor: u64) -> f64 {
-    (dividend as f64 / divisor as f64) * 100.0
+pub const fn perc_trunc_u64(dividend: u64, divisor: u64) -> Option<f64> {
+    if divisor == 0 {
+        return None;
+    }
+    Some((dividend as f64 / divisor as f64) * 100.0)
 }
 
 #[inline]
@@ -699,6 +702,12 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
+#[test]
+fn test_perc_trunc_u64_zero_divisor() {
+    assert_eq!(perc_trunc_u64(0, 0), None);
+    assert_eq!(perc_trunc_u64(100, 0), None);
+    assert!((perc_trunc_u64(1, 4).unwrap() - 25.0).abs() < 1e-12);
+}
 #[test]
 fn test_format_host_port() {
     assert_eq!(format_host_port("127.0.0.1", 9735), "127.0.0.1:9735");

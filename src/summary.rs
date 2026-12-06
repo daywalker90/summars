@@ -121,23 +121,25 @@ pub async fn summary(
         .await?;
     log::debug!("Listfunds. Total: {}ms", now.elapsed().as_millis());
 
-    let max_chan_sides: Vec<u64> = peer_channels
+    let mut graph_max_chan_side_msat = 0_u64;
+    for channel in peer_channels
         .iter()
         .filter(|channel| !is_chan_filtered(&config, channel))
-        .flat_map(|channel| {
-            vec![
-                Amount::msat(&channel.to_us_msat.unwrap_or(Amount::from_msat(0))),
-                Amount::msat(&channel.total_msat.unwrap_or(Amount::from_msat(0))).saturating_sub(
-                    Amount::msat(&channel.to_us_msat.unwrap_or(Amount::from_msat(0))),
-                ),
-            ]
-        })
-        .collect();
-    let graph_max_chan_side_msat = max_chan_sides
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(u64::default());
+    {
+        if let Some(to_us) = channel.to_us_msat.map(|a| Amount::msat(&a)) {
+            if let Some(total) = channel.total_msat.map(|a| Amount::msat(&a)) {
+                let to_them = total.checked_sub(to_us).ok_or_else(|| {
+                    anyhow!(
+                        "Channel with {} has to_us_msat ({to_us}) greater than total_msat ({total})",
+                        channel.peer_id
+                    )
+                })?;
+                graph_max_chan_side_msat = graph_max_chan_side_msat.max(to_us).max(to_them);
+            } else {
+                graph_max_chan_side_msat = graph_max_chan_side_msat.max(to_us);
+            }
+        }
+    }
 
     let mut full_node_data = FullNodeData::new(getinfo.id, graph_max_chan_side_msat);
 
@@ -464,40 +466,34 @@ async fn build_channels_map(
         }
         let alias = get_alias(rpc, plugin, chan.peer_id).await?;
 
-        let to_us_msat = Amount::msat(
-            &chan
-                .to_us_msat
-                .ok_or(anyhow!("Channel with {} has no msats to us!", chan.peer_id))?,
-        );
-        let total_msat = Amount::msat(&chan.total_msat.ok_or(anyhow!(
-            "Channel with {} has no total amount!",
-            chan.peer_id
-        ))?);
-        let our_reserve = Amount::msat(
-            &chan
-                .our_reserve_msat
-                .ok_or(anyhow!("Channel with {} has no our_reserve!", chan.peer_id))?,
-        );
-        let their_reserve = Amount::msat(&chan.their_reserve_msat.ok_or(anyhow!(
-            "Channel with {} has no their_reserve!",
-            chan.peer_id
-        ))?);
+        let to_us_msat = chan.to_us_msat.map(|a| Amount::msat(&a));
+        let total_msat = chan.total_msat.map(|a| Amount::msat(&a));
 
         if matches!(
             chan.state,
             ChannelState::CHANNELD_NORMAL | ChannelState::CHANNELD_AWAITING_SPLICE
         ) {
-            if our_reserve < to_us_msat {
-                full_node_data.node_summary.avail_out += to_us_msat - our_reserve;
+            if let (Some(to_us), Some(our_reserve)) =
+                (to_us_msat, chan.our_reserve_msat.map(|a| Amount::msat(&a)))
+            {
+                if our_reserve < to_us {
+                    full_node_data.node_summary.avail_out += to_us - our_reserve;
+                }
             }
-            let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
-                anyhow!(
-                    "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
-                    chan.peer_id
-                )
-            })?;
-            if their_reserve < to_them_msat {
-                full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
+            if let (Some(total), Some(to_us), Some(their_reserve)) = (
+                total_msat,
+                to_us_msat,
+                chan.their_reserve_msat.map(|a| Amount::msat(&a)),
+            ) {
+                let to_them_msat = total.checked_sub(to_us).ok_or_else(|| {
+                    anyhow!(
+                        "Channel with {} has to_us_msat ({to_us}) greater than total_msat ({total})",
+                        chan.peer_id
+                    )
+                })?;
+                if their_reserve < to_them_msat {
+                    full_node_data.node_summary.avail_in += to_them_msat - their_reserve;
+                }
             }
         }
 
@@ -573,21 +569,17 @@ fn chan_to_summary(
 ) -> Result<Summary, Error> {
     let statestr = ShortChannelState(chan.state);
 
-    let to_us_msat = Amount::msat(
-        &chan
-            .to_us_msat
-            .ok_or(anyhow!("Channel with {} has no msats to us!", chan.peer_id))?,
-    );
-    let total_msat = Amount::msat(&chan.total_msat.ok_or(anyhow!(
-        "Channel with {} has no total amount!",
-        chan.peer_id
-    ))?);
-    let to_them_msat = total_msat.checked_sub(to_us_msat).ok_or_else(|| {
-        anyhow!(
-            "Channel with {} has to_us_msat ({to_us_msat}) greater than total_msat ({total_msat})",
-            chan.peer_id
-        )
-    })?;
+    let to_us_msat = chan.to_us_msat.map(|a| Amount::msat(&a));
+    let total_msat = chan.total_msat.map(|a| Amount::msat(&a));
+    let to_them_msat = match (total_msat, to_us_msat) {
+        (Some(total), Some(to_us)) => Some(total.checked_sub(to_us).ok_or_else(|| {
+            anyhow!(
+                "Channel with {} has to_us_msat ({to_us}) greater than total_msat ({total})",
+                chan.peer_id
+            )
+        })?),
+        _ => None,
+    };
 
     let (in_base, in_ppm) = chan
         .updates
@@ -601,7 +593,12 @@ fn chan_to_summary(
         });
 
     let graph_sats = if config.columns.contains(&SummaryColumns::GRAPH_SATS) {
-        draw_chans_graph(config, to_us_msat, to_them_msat, graph_max_chan_side_msat)
+        match (to_us_msat, to_them_msat) {
+            (Some(to_us), Some(to_them)) => {
+                draw_chans_graph(config, to_us, to_them, graph_max_chan_side_msat)
+            }
+            _ => MISSING_VALUE.to_owned(),
+        }
     } else {
         String::new()
     };
@@ -610,9 +607,9 @@ fn chan_to_summary(
 
     Ok(Summary {
         graph_sats,
-        out_sats: rounded_div_u64(to_us_msat, 1_000),
-        in_sats: rounded_div_u64(to_them_msat, 1_000),
-        total_sats: rounded_div_u64(total_msat, 1_000),
+        out_sats: to_us_msat.map(|v| rounded_div_u64(v, 1_000)),
+        in_sats: to_them_msat.map(|v| rounded_div_u64(v, 1_000)),
+        total_sats: total_msat.map(|v| rounded_div_u64(v, 1_000)),
         scid_raw: chan.short_channel_id,
         scid: chan
             .short_channel_id
@@ -640,7 +637,10 @@ fn chan_to_summary(
         uptime: avail.map(|a| a * 100.0),
         htlcs: chan.htlcs.as_ref().map_or(0, Vec::len),
         state: statestr.to_string(),
-        perc_us: perc_trunc_u64(to_us_msat, total_msat),
+        perc_us: match (to_us_msat, total_msat) {
+            (Some(to_us), Some(total)) => perc_trunc_u64(to_us, total),
+            _ => None,
+        },
         ping: None,
     })
 }
@@ -748,9 +748,9 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
     }
 
     match config.sort_by {
-        SummaryColumns::OUT_SATS => sort_by_key!(|x: &Summary| x.out_sats),
-        SummaryColumns::IN_SATS => sort_by_key!(|x: &Summary| x.in_sats),
-        SummaryColumns::TOTAL_SATS => sort_by_key!(|x: &Summary| x.total_sats),
+        SummaryColumns::OUT_SATS => sort_by_opt_key!(|x: &Summary| x.out_sats),
+        SummaryColumns::IN_SATS => sort_by_opt_key!(|x: &Summary| x.in_sats),
+        SummaryColumns::TOTAL_SATS => sort_by_opt_key!(|x: &Summary| x.total_sats),
         SummaryColumns::MIN_HTLC => sort_by_opt_key!(|x: &Summary| x.min_htlc),
         SummaryColumns::MAX_HTLC => sort_by_opt_key!(|x: &Summary| x.max_htlc),
         SummaryColumns::FLAG => sort_by_key!(|x: &Summary| x.flag.clone()),
@@ -785,16 +785,18 @@ fn sort_summary(config: &Config, table: &mut [Summary]) {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         }),
-        SummaryColumns::PERC_US => table.sort_by(|a, b| {
-            let ord = a
-                .perc_us
-                .partial_cmp(&b.perc_us)
-                .unwrap_or(std::cmp::Ordering::Equal);
-            if config.sort_reverse {
-                ord.reverse()
-            } else {
-                ord
+        SummaryColumns::PERC_US => table.sort_by(|a, b| match (a.perc_us, b.perc_us) {
+            (Some(va), Some(vb)) => {
+                let ord = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+                if config.sort_reverse {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         }),
     }
 }
@@ -836,9 +838,15 @@ fn build_summary_table(
         for col in cols {
             let cell = match col {
                 SummaryColumns::GRAPH_SATS => std::mem::take(&mut ch.graph_sats),
-                SummaryColumns::OUT_SATS => fmts.u64_to_sat_string(ch.out_sats),
-                SummaryColumns::IN_SATS => fmts.u64_to_sat_string(ch.in_sats),
-                SummaryColumns::TOTAL_SATS => fmts.u64_to_sat_string(ch.total_sats),
+                SummaryColumns::OUT_SATS => ch
+                    .out_sats
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::IN_SATS => ch
+                    .in_sats
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
+                SummaryColumns::TOTAL_SATS => ch
+                    .total_sats
+                    .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
                 SummaryColumns::SCID => std::mem::take(&mut ch.scid),
                 SummaryColumns::MAX_HTLC => ch
                     .max_htlc
@@ -879,13 +887,16 @@ fn build_summary_table(
                 ),
                 SummaryColumns::HTLCS => ch.htlcs.to_string(),
                 SummaryColumns::STATE => std::mem::take(&mut ch.state),
-                SummaryColumns::PERC_US => {
-                    if ch.perc_us < 0.0 {
-                        MISSING_VALUE.to_owned()
-                    } else {
-                        format!("{:.1}%", ch.perc_us)
-                    }
-                }
+                SummaryColumns::PERC_US => ch.perc_us.map_or_else(
+                    || MISSING_VALUE.to_owned(),
+                    |p| {
+                        if p < 0.0 {
+                            MISSING_VALUE.to_owned()
+                        } else {
+                            format!("{p:.1}%")
+                        }
+                    },
+                ),
                 SummaryColumns::PING => ch
                     .ping
                     .map_or_else(|| MISSING_VALUE.to_owned(), |v| fmts.u64_to_sat_string(v)),
@@ -1149,9 +1160,9 @@ mod tests {
     ) -> Summary {
         Summary {
             graph_sats: String::new(),
-            out_sats: 0,
-            in_sats: 0,
-            total_sats: 0,
+            out_sats: Some(0),
+            in_sats: Some(0),
+            total_sats: Some(0),
             scid_raw,
             scid: scid_raw.map_or_else(|| "PENDING".to_owned(), |s| s.to_string()),
             max_htlc: None,
@@ -1172,7 +1183,7 @@ mod tests {
             uptime,
             htlcs: 0,
             state: "OK".to_owned(),
-            perc_us: 50.0,
+            perc_us: Some(50.0),
             ping,
         }
     }
