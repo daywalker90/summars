@@ -380,9 +380,12 @@ pub trait TableColumn: Copy + Eq + std::hash::Hash + Display + FromStr + 'static
 pub struct Summary {
     #[serde(skip_serializing)]
     pub graph_sats: String,
-    pub out_sats: u64,
-    pub in_sats: u64,
-    pub total_sats: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_sats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_sats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_sats: Option<u64>,
     #[serde(skip_serializing)]
     pub scid_raw: Option<ShortChannelId>,
     pub scid: String,
@@ -409,7 +412,8 @@ pub struct Summary {
     pub uptime: Option<f64>,
     pub htlcs: usize,
     pub state: String,
-    pub perc_us: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perc_us: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping: Option<u64>,
 }
@@ -447,8 +451,10 @@ impl_table_column!(
     exclude_default = [
         GRAPH_SATS, PERC_US, TOTAL_SATS, MIN_HTLC, IN_BASE, IN_PPM, PING
     ],
-    numerical = [OUT_SATS, IN_SATS, TOTAL_SATS],
-    optional_numerical = [MIN_HTLC, MAX_HTLC, BASE, PPM, IN_BASE, IN_PPM, PING],
+    numerical = [],
+    optional_numerical = [
+        OUT_SATS, IN_SATS, TOTAL_SATS, MIN_HTLC, MAX_HTLC, BASE, PPM, IN_BASE, IN_PPM, PING
+    ],
 );
 
 #[derive(Debug, Serialize)]
