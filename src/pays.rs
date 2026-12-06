@@ -52,10 +52,12 @@ use crate::{
         TableColumn,
     },
     util::{
+        CutoffProbe,
         LocaleFormatters,
         accumulate_msat,
         apply_cell_width_fast,
         apply_column_width,
+        find_cutoff_index,
         get_alias,
         hex_encode,
         replace_escaping_chars_owned,
@@ -254,90 +256,43 @@ pub async fn gather_pays_data(
     Ok(())
 }
 
+struct PayCutoffProbe<'a>(&'a mut ClnRpc);
+
+impl CutoffProbe for PayCutoffProbe<'_> {
+    async fn probe_first(&mut self, start: u64) -> Result<Option<(u64, Option<u64>)>, Error> {
+        let first = self
+            .0
+            .call_typed(&ListpaysRequest {
+                bolt11: None,
+                payment_hash: None,
+                status: Some(ListpaysStatus::COMPLETE),
+                index: Some(ListpaysIndex::UPDATED),
+                start: Some(start),
+                limit: Some(1),
+            })
+            .await?
+            .pays
+            .into_iter()
+            .next();
+        Ok(first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))))
+    }
+}
+
 async fn find_pay_cutoff_index(
     rpc: &mut ClnRpc,
     tail_start: u64,
     cutoff_timestamp: u64,
     rpc_calls: &mut usize,
 ) -> Result<Option<u64>, Error> {
-    let mut hi_in = tail_start;
-    let mut step: u64 = PAGE_SIZE * 2;
-    let mut probe_base = tail_start;
-
-    let mut lo_old = loop {
-        let probe = probe_base.saturating_sub(step).max(1);
-        *rpc_calls += 1;
-        let first = rpc
-            .call_typed(&ListpaysRequest {
-                bolt11: None,
-                payment_hash: None,
-                status: Some(ListpaysStatus::COMPLETE),
-                index: Some(ListpaysIndex::UPDATED),
-                start: Some(probe),
-                limit: Some(1),
-            })
-            .await?
-            .pays
-            .into_iter()
-            .next();
-
-        match first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))) {
-            None => {
-                hi_in = probe;
-                if probe == 1 {
-                    return Ok(None);
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-            Some((idx, _)) if idx >= hi_in => {
-                hi_in = probe;
-                if probe == 1 {
-                    return Ok(None);
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-            Some((idx, Some(ts))) if ts < cutoff_timestamp => {
-                break idx;
-            }
-            Some((idx, _)) => {
-                hi_in = idx;
-                if probe == 1 {
-                    return Ok(Some(idx));
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-        }
-    };
-
-    while hi_in.saturating_sub(lo_old) > PAGE_SIZE {
-        let mid = lo_old + (hi_in - lo_old) / 2;
-        *rpc_calls += 1;
-        let first = rpc
-            .call_typed(&ListpaysRequest {
-                bolt11: None,
-                payment_hash: None,
-                status: Some(ListpaysStatus::COMPLETE),
-                index: Some(ListpaysIndex::UPDATED),
-                start: Some(mid),
-                limit: Some(1),
-            })
-            .await?
-            .pays
-            .into_iter()
-            .next();
-
-        match first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))) {
-            None => hi_in = mid,
-            Some((idx, _)) if idx >= hi_in => hi_in = mid,
-            Some((idx, Some(ts))) if ts < cutoff_timestamp => lo_old = idx,
-            Some((idx, _)) => hi_in = idx,
-        }
-    }
-
-    Ok(Some(lo_old + 1))
+    let mut probe = PayCutoffProbe(rpc);
+    find_cutoff_index(
+        &mut probe,
+        tail_start,
+        cutoff_timestamp,
+        PAGE_SIZE,
+        rpc_calls,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

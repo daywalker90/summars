@@ -47,12 +47,14 @@ use crate::{
         TableColumn,
     },
     util::{
+        CutoffProbe,
         LocaleFormatters,
         accumulate_msat,
         apply_cell_width_fast,
         apply_column_width,
         f64_to_u64_trunc,
         feeppm_effective_from_amts,
+        find_cutoff_index,
         get_alias,
         rounded_div_u64,
     },
@@ -251,6 +253,31 @@ async fn build_scid_alias_map(
     map
 }
 
+struct ForwardCutoffProbe<'a>(&'a mut ClnRpc);
+
+impl CutoffProbe for ForwardCutoffProbe<'_> {
+    async fn probe_first(&mut self, start: u64) -> Result<Option<(u64, Option<u64>)>, Error> {
+        let first = self
+            .0
+            .call_typed(&ListforwardsRequest {
+                status: Some(ListforwardsStatus::SETTLED),
+                in_channel: None,
+                out_channel: None,
+                index: Some(ListforwardsIndex::UPDATED),
+                start: Some(start),
+                limit: Some(1),
+            })
+            .await?
+            .forwards
+            .into_iter()
+            .next();
+        Ok(first.and_then(|f| {
+            f.updated_index
+                .map(|idx| (idx, f.resolved_time.map(f64_to_u64_trunc)))
+        }))
+    }
+}
+
 /// Locate the earliest `updated_index < tail_start` whose settled forward is
 /// near or at `cutoff_timestamp`, skipping arbitrary failed-forward gaps via
 /// exponential backward probing + binary search (`limit = 1`).
@@ -260,90 +287,15 @@ async fn find_forward_cutoff_index(
     cutoff_timestamp: u64,
     rpc_calls: &mut usize,
 ) -> Result<Option<u64>, Error> {
-    let mut hi_in = tail_start;
-    let mut step: u64 = PAGE_SIZE * 2;
-    let mut probe_base = tail_start;
-
-    let mut lo_old = loop {
-        let probe = probe_base.saturating_sub(step).max(1);
-        *rpc_calls += 1;
-        let first = rpc
-            .call_typed(&ListforwardsRequest {
-                status: Some(ListforwardsStatus::SETTLED),
-                in_channel: None,
-                out_channel: None,
-                index: Some(ListforwardsIndex::UPDATED),
-                start: Some(probe),
-                limit: Some(1),
-            })
-            .await?
-            .forwards
-            .into_iter()
-            .next();
-
-        match first.and_then(|f| {
-            f.updated_index
-                .map(|idx| (idx, f.resolved_time.map(f64_to_u64_trunc)))
-        }) {
-            None => {
-                hi_in = probe;
-                if probe == 1 {
-                    return Ok(None);
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-            Some((idx, _)) if idx >= hi_in => {
-                hi_in = probe;
-                if probe == 1 {
-                    return Ok(None);
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-            Some((idx, Some(ts))) if ts < cutoff_timestamp => {
-                break idx;
-            }
-            Some((idx, _)) => {
-                hi_in = idx;
-                if probe == 1 {
-                    return Ok(Some(idx));
-                }
-                probe_base = probe;
-                step = step.saturating_mul(2);
-            }
-        }
-    };
-
-    while hi_in.saturating_sub(lo_old) > PAGE_SIZE {
-        let mid = lo_old + (hi_in - lo_old) / 2;
-        *rpc_calls += 1;
-        let first = rpc
-            .call_typed(&ListforwardsRequest {
-                status: Some(ListforwardsStatus::SETTLED),
-                in_channel: None,
-                out_channel: None,
-                index: Some(ListforwardsIndex::UPDATED),
-                start: Some(mid),
-                limit: Some(1),
-            })
-            .await?
-            .forwards
-            .into_iter()
-            .next();
-
-        match first.and_then(|f| {
-            f.updated_index
-                .map(|idx| (idx, f.resolved_time.map(f64_to_u64_trunc)))
-        }) {
-            None => hi_in = mid,
-            Some((idx, _)) if idx >= hi_in => hi_in = mid,
-            Some((idx, Some(ts))) if ts < cutoff_timestamp => lo_old = idx,
-            Some((idx, _)) => hi_in = idx,
-        }
-    }
-
-    Ok(Some(lo_old + 1))
+    let mut probe = ForwardCutoffProbe(rpc);
+    find_cutoff_index(
+        &mut probe,
+        tail_start,
+        cutoff_timestamp,
+        PAGE_SIZE,
+        rpc_calls,
+    )
+    .await
 }
 
 fn process_forward(
