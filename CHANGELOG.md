@@ -1,5 +1,52 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Make `summars-closed-channels-columns` dynamic so `setconfig` can update it at runtime.
+- Add `splicing`, `in_base`, and `in_ppm` to channel entries in `summars-json` output.
+- Add a table footer that shows how many malformed entries `summars` skipped.
+- Allow passing an empty string to `summars-exclude-states` to clear all exclusions.
+- Support non-Gregorian calendar locales (for example, `th-TH`, `fa-IR`, `ar-SA`, and `ja-JP-u-ca-japanese`) when formatting timestamps.
+
+### Changed
+- Speed up flow tables by skipping gaps during cutoff pagination and returning early when no entries match.
+- Reduce memory use and lookups with pre-resolved alias maps and bounded row buffers for `summars-*-limit`.
+- Sort and truncate closed channels before resolving peer aliases.
+- Reuse ICU formatters, build only selected columns, and move values into JSON arrays to speed up output. Ping peers and fetch CLN and `hold` invoices concurrently.
+- Sort missing (`N/A`) values last in optional channel columns for both ascending and reverse sort order.
+- Show missing channel amounts, reserves, undefined percentages, pending SCIDs, and unknown uptime as `N/A` in tables and omit them in JSON. Previously, these values made the command fail or used zero or sentinel values.
+- Fix the spelling of `DUAL_COMMITTED` in output and help text. Keep accepting `DUAL_COMITTED` for backwards compatibility.
+- Reject non-empty positional arguments to `summars`, empty column lists, and duplicate columns in any letter case.
+- Reject hour windows and `summars-refresh-alias` values that overflow. Always check option dependencies, even without per-call overrides.
+- Keep an existing `CLN_PLUGIN_LOG` environment variable at startup instead of overwriting it.
+- Raise the minimum Rust version (MSRV) to `1.95` and update dependencies.
+
+### Fixed
+- `hold` invoices: track pagination windows accurately and avoid panicking when a paid invoice has no preimage.
+- `hold` invoices: sum only paid HTLCs with checked arithmetic. Detect hold invoices with an explicit flag instead of `label == "holdinvoice"`.
+- Availability tracking: reload the window and interval on each tick. Count each peer once across multiple active channels, and fix initial rolling average weights.
+- Availability tracking: write `availdb.json` atomically and initialize new files with `{}`. Log a warning on corrupt files and retry after temporary errors instead of stopping.
+- Alias refresh: fix the 60-second retry loop from `NaN` division on nodes with no peers. Handle empty or missing `sendpays` indexes without panicking.
+- Alias refresh: cache peer feature bits during on-demand lookups and swap refreshed caches atomically.
+- Skip malformed entries in channels, closed channels, forwards, pays, and invoices with a warning instead of failing the command.
+- Use checked arithmetic for all accounting totals, timestamp and window math, and option checks.
+- `pays`: add `amount_sent_msat` to pay and self-pay totals even when `amount_msat` is missing (for example, keysend or amountless payments).
+- Make cutoff timestamp checks inclusive for `forwards` and `pays` to match `invoices`.
+- Count only confirmed outputs in `num_utxos` so it matches `utxo_amount`.
+- Keep valid `0ms` pings separate from missing pings (`N/A` in tables, omitted in JSON). Do not ping offline peers.
+- Put brackets around IPv6 addresses in node addresses and the `hold` gRPC endpoint URL.
+- Skip local socket bindings without an address when picking a fallback node address.
+- Keep closed channels without `last_stable_connection` instead of dropping them. Format `HTLCS_SENT` as a number.
+- Avoid panicking on missing optional channel fields. Include `DUALOPEND_OPEN_COMMITTED` and `DUALOPEND_OPEN_COMMIT_READY` in active channel states.
+- Exclude filtered channels from `GRAPH_SATS` bar scaling so hidden channels do not affect visible bars.
+- Stop `summars-max-*-length` options from truncating or wrapping table headers.
+- Resolve peer aliases for forwards on zero-conf channels using the local SCID alias when a confirmed SCID is missing.
+- Save `setconfig` changes in memory only after CLN accepts the update.
+- Keep the original error when startup fails, and avoid panicking on non-UTF-8 paths.
+- Fix offline Nix builds by including `.proto` files and using a pre-set `PROTOC` environment variable.
+- Update the `summars` RPC summary, option help text, and `README.md` to match current behavior. Fix typos in error messages.
+
 ## [6.2.4] - 2026-10-22
 
 ### Changed
