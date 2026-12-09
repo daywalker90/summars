@@ -81,9 +81,9 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_columns: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::Columns.as_key(),
         &default_columns,
-        "Enabled columns in the channel table. Available columns are: \
+        "Comma-separated list of enabled columns in the channels table. Valid columns: \
         `GRAPH_SATS,PERC_US,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,MIN_HTLC,MAX_HTLC,FLAG,BASE,IN_BASE,\
-        PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`",
+        PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`.",
     )
     .dynamic();
 
@@ -100,9 +100,9 @@ async fn main() -> Result<(), anyhow::Error> {
         ConfigOption::new_str_with_default(
             Opt::ClosedChannelsColumns.as_key(),
             &default_closed_channels_columns,
-            "Enabled columns in the closed channels table. Available columns are: \
-        `LAST_CONNECT, OUT_SATS, IN_SATS, TOTAL_SATS, SCID, PRIVATE, ALIAS, PEER_ID, HTLCS_SENT, \
-        CLOSE_CAUSE`",
+            "Comma-separated list of enabled columns in the closed channels table. Valid columns: \
+            `LAST_CONNECT,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,PRIVATE,ALIAS,PEER_ID,HTLCS_SENT,\
+            CLOSE_CAUSE`.",
         )
         .dynamic();
 
@@ -110,15 +110,15 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_sort_by: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::SortBy.as_key(),
         &default_sort_col,
-        "Sort by column name. Use `-` before the column name to reverse the sort. Available \
-        values are: `PERC_US,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,MIN_HTLC,MAX_HTLC,FLAG,BASE,\
-        IN_BASE,PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`",
+        "Sort the channels table by column name. Add `-` before the column name to reverse the \
+        sort order. Valid values: `PERC_US,OUT_SATS,IN_SATS,TOTAL_SATS,SCID,MIN_HTLC,MAX_HTLC,\
+        FLAG,BASE,IN_BASE,PPM,IN_PPM,ALIAS,PEER_ID,UPTIME,HTLCS,STATE,PING`.",
     )
     .dynamic();
 
     let opt_exclude_channel_states: StringConfigOption = ConfigOption::new_str_no_default(
         Opt::ExcludeChannelStates.as_key(),
-        "Exclude channels in the given states from the summary table. Use a comma-separated \
+        "Exclude channels in the given states from the channels table. Use a comma-separated \
         list of: `OPENING,AWAIT_LOCK,OK,SHUTTING_DOWN,CLOSINGD_SIGEX,CLOSINGD_DONE,\
         AWAIT_UNILATERAL,FUNDING_SPEND,ONCHAIN,DUAL_OPEN,DUAL_COMMITTED,DUAL_COMMIT_RDY,\
         DUAL_AWAIT,AWAIT_SPLICE,CLOSED`, `PUBLIC` or `PRIVATE`, or `ONLINE` or `OFFLINE`.",
@@ -128,14 +128,14 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_forwards: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::Forwards.as_key(),
         default_config.forwards as i64,
-        "Show last x hours of forwards.",
+        "Show successful forwards from the last x hours.",
     )
     .dynamic();
 
     let opt_forwards_limit: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::ForwardsLimit.as_key(),
         default_config.forwards_limit as i64,
-        "Limit forwards table to the last x entries.",
+        "Limit the forwards table to the last x entries.",
     )
     .dynamic();
 
@@ -144,9 +144,9 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_forwards_columns: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::ForwardsColumns.as_key(),
         &default_forwards_columns,
-        "Enabled columns in the forwards table. Available columns are: \
-        `received_time, resolved_time, in_channel, out_channel, in_alias, out_alias, \
-        in_sats, in_msats, out_sats, out_msats, fee_sats, fee_msats, eff_fee_ppm`",
+        "Comma-separated list of enabled columns in the forwards table. Valid columns: \
+        `received_time,resolved_time,in_channel,out_channel,in_alias,out_alias,\
+        in_sats,in_msats,out_sats,out_msats,fee_sats,fee_msats,eff_fee_ppm`.",
     )
     .dynamic();
 
@@ -155,7 +155,7 @@ async fn main() -> Result<(), anyhow::Error> {
         default_config
             .forwards_filter_amt_msat
             .map_or(-1, |v| v as i64),
-        "Filter forwards smaller than or equal to x msats.",
+        "Filter out forwards with an in amount less than or equal to x msat.",
     )
     .dynamic();
 
@@ -164,21 +164,21 @@ async fn main() -> Result<(), anyhow::Error> {
         default_config
             .forwards_filter_fee_msat
             .map_or(-1, |v| v as i64),
-        "Filter forwards with less than or equal to x msats in fees.",
+        "Filter out forwards with a fee amount less than or equal to x msat.",
     )
     .dynamic();
 
     let opt_pays: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::Pays.as_key(),
         default_config.pays as i64,
-        "Show last x hours of pays.",
+        "Show successful payments from the last x hours.",
     )
     .dynamic();
 
     let opt_pays_limit: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::PaysLimit.as_key(),
         default_config.pays_limit as i64,
-        "Limit pays table to the last x entries.",
+        "Limit the pays table to the last x entries.",
     )
     .dynamic();
 
@@ -186,9 +186,9 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_pays_columns: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::PaysColumns.as_key(),
         &default_pays_columns,
-        "Enabled columns in the pays table. Available columns are: \
-        `completed_at, payment_hash, sats_requested, msats_requested, sats_sent, msats_sent, \
-        fee_sats, fee_msats, destination, description, preimage`",
+        "Comma-separated list of enabled columns in the pays table. Valid columns: \
+        `completed_at,payment_hash,sats_requested,msats_requested,sats_sent,msats_sent,\
+        fee_sats,fee_msats,destination,description,preimage`.",
     )
     .dynamic();
 
@@ -202,14 +202,14 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_invoices: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::Invoices.as_key(),
         default_config.invoices as i64,
-        "Show last x hours of invoices.",
+        "Show paid invoices from the last x hours.",
     )
     .dynamic();
 
     let opt_invoices_limit: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::InvoicesLimit.as_key(),
         default_config.invoices_limit as i64,
-        "Limit invoices table to the last x entries.",
+        "Limit the invoices table to the last x entries.",
     )
     .dynamic();
 
@@ -218,15 +218,15 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_invoices_columns: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::InvoicesColumns.as_key(),
         &default_invoices_columns,
-        "Enabled columns in the invoices table. Available columns are: \
-        `paid_at, label, description, sats_received, msats_received, payment_hash, preimage`",
+        "Comma-separated list of enabled columns in the invoices table. Valid columns: \
+        `paid_at,label,description,sats_received,msats_received,payment_hash,preimage`.",
     )
     .dynamic();
 
     let opt_max_label_length: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::MaxLabelLength.as_key(),
         default_config.max_label_length,
-        "Max string length of an invoice label.",
+        "Maximum length of an invoice label.",
     )
     .dynamic();
 
@@ -235,7 +235,7 @@ async fn main() -> Result<(), anyhow::Error> {
         default_config
             .invoices_filter_amt_msat
             .map_or(-1, |v| v as i64),
-        "Filter invoices smaller than or equal to x msats.",
+        "Filter out invoices with a received amount less than or equal to x msat.",
     )
     .dynamic();
 
@@ -243,35 +243,35 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_locale: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::Locale.as_key(),
         &default_locale,
-        "Set locale used for thousand delimiter, time etc.",
+        "Set the locale for number and date formatting.",
     )
     .dynamic();
 
     let opt_refresh_alias: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::RefreshAlias.as_key(),
         default_config.refresh_alias as i64,
-        "Set frequency of alias cache refresh in hours.",
+        "Hours between refreshes of node aliases in memory.",
     )
     .dynamic();
 
     let opt_max_alias_length: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::MaxAliasLength.as_key(),
         default_config.max_alias_length,
-        "Max string length of alias.",
+        "Maximum length of an alias or payment destination.",
     )
     .dynamic();
 
     let opt_availability_interval: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::AvailabilityInterval.as_key(),
         default_config.availability_interval as i64,
-        "How often in seconds the availability should be calculated.",
+        "Seconds between availability calculations.",
     )
     .dynamic();
 
     let opt_availability_window: DefaultIntegerConfigOption = ConfigOption::new_i64_with_default(
         Opt::AvailabilityWindow.as_key(),
         default_config.availability_window as i64,
-        "How many hours the availability should be averaged over.",
+        "Time window in hours to average availability.",
     )
     .dynamic();
 
@@ -286,7 +286,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_style: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::Style.as_key(),
         &default_style,
-        "Set the table style for the summary and closed channels tables.",
+        "Set the table style for the channels and closed channels tables.",
     )
     .dynamic();
 
@@ -294,14 +294,14 @@ async fn main() -> Result<(), anyhow::Error> {
     let opt_flow_style: DefaultStringConfigOption = ConfigOption::new_str_with_default(
         Opt::FlowStyle.as_key(),
         &default_flow_style,
-        "Set style for the flow tables (forwards, pays, invoices).",
+        "Set the table style for the flow tables (forwards, pays, and invoices).",
     )
     .dynamic();
 
     let opt_json: DefaultBooleanConfigOption = ConfigOption::new_bool_with_default(
         Opt::Json.as_key(),
         default_config.json,
-        "Set output to json.",
+        "Return output in JSON format.",
     )
     .dynamic();
 
@@ -337,13 +337,13 @@ async fn main() -> Result<(), anyhow::Error> {
         .setconfig_callback(setconfig_callback)
         .rpcmethod(
             "summars",
-            "Show a summary of channels. Can also show closed channels, recent forwards, \
+            "Show a summary of your channels. It can also show closed channels, recent forwards, \
             payments, and paid invoices.",
             summary,
         )
         .rpcmethod(
             "summars-refreshalias",
-            "Refresh the alias cache manually",
+            "Refresh the peer alias cache manually.",
             summars_refreshalias,
         )
         .dynamic()
