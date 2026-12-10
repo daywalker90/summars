@@ -1,6 +1,6 @@
 [package]
 name = "summars"
-version = "6.2.4"
+version = "6.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 
