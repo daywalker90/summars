@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.3.0] - 2026-12-10
 
 ### Added
 - Make `summars-closed-channels-columns` dynamic so `setconfig` can update it at runtime.
@@ -20,7 +20,7 @@
 - Reject non-empty positional arguments to `summars`, empty column lists, and duplicate columns in any letter case.
 - Reject hour windows and `summars-refresh-alias` values that overflow. Always check option dependencies, even without per-call overrides.
 - Keep an existing `CLN_PLUGIN_LOG` environment variable at startup instead of overwriting it.
-- Raise the minimum Rust version (MSRV) to `1.95` and update dependencies.
+- Raise the minimum Rust version (MSRV) to `1.95`, replace `chrono` with `jiff`, and update dependencies (including `cln-rpc` 0.8 and `cln-plugin` 0.8).
 
 ### Fixed
 - `hold` invoices: track pagination windows accurately and avoid panicking when a paid invoice has no preimage.
