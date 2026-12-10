@@ -1413,6 +1413,7 @@ mod tests {
             "state": "CHANNELD_NORMAL",
             "opener": "local",
             "features": [],
+            "channel_type": { "bits": [], "names": [] },
             "to_us_msat": 2_000_000,
             "total_msat": 1_000_000
         }))

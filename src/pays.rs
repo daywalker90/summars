@@ -131,7 +131,7 @@ pub async fn gather_pays_data(
         let Some(_updated_index) = pay.updated_index else {
             continue;
         };
-        let Some(completed_at) = pay.completed_at else {
+        let Some(completed_at) = pay.completed_at.map(u64::from) else {
             continue;
         };
         if completed_at < cutoff_timestamp {
@@ -197,7 +197,7 @@ pub async fn gather_pays_data(
                         hit_tail = true;
                         break;
                     }
-                    let Some(completed_at) = pay.completed_at else {
+                    let Some(completed_at) = pay.completed_at.map(u64::from) else {
                         continue;
                     };
                     if completed_at < cutoff_timestamp {
@@ -265,7 +265,10 @@ impl CutoffProbe for PayCutoffProbe<'_> {
             .pays
             .into_iter()
             .next();
-        Ok(first.and_then(|p| p.updated_index.map(|idx| (idx, p.completed_at))))
+        Ok(first.and_then(|p| {
+            p.updated_index
+                .map(|idx| (idx, p.completed_at.map(u64::from)))
+        }))
     }
 }
 
@@ -299,16 +302,7 @@ async fn process_pay(
     plugin: &Plugin<PluginState>,
     rows_target: Option<(&mut VecDeque<Pays>, usize)>,
 ) -> Result<(), Error> {
-    let msats_sent = if let Some(amt_sent) = pay.amount_sent_msat {
-        amt_sent.msat()
-    } else {
-        log::warn!(
-            "Skipping malformed completed pay {}: missing amount_sent_msat",
-            pay.payment_hash
-        );
-        full_node_data.malformed_counts.pays += 1;
-        return Ok(());
-    };
+    let msats_sent = pay.amount_sent_msat.msat();
 
     let is_self_pay = pay.destination == Some(full_node_data.my_pubkey);
     let msats_requested = pay.amount_msat.map(|a| Amount::msat(&a));
