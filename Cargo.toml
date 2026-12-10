@@ -35,7 +35,7 @@ icu_datetime = "2"
 icu_calendar = "2"
 icu_time = "2"
 
-chrono = "0.4"
+jiff = "1"
 parking_lot = "0.13"
 
 strum = { version = "0.28", features = ["derive"] }

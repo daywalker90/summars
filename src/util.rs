@@ -1,10 +1,6 @@
-use std::{
-    path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
-use chrono::{Datelike, Local, Timelike, Utc};
 use cln_plugin::{Error, Plugin};
 use cln_rpc::{
     ClnRpc,
@@ -15,6 +11,7 @@ use fixed_decimal::{FixedInteger, Sign, UnsignedDecimal};
 use icu_datetime::{DateTimeFormatter, fieldsets};
 use icu_decimal::{DecimalFormatter, options::DecimalFormatterOptions};
 use icu_locale::Locale;
+use jiff::{Timestamp, tz::TimeZone};
 use tabled::{
     Table,
     settings::{
@@ -162,13 +159,14 @@ impl LocaleFormatters {
                 self.datetime.insert(fmt)
             }
         };
-        let d = UNIX_EPOCH
-            .checked_add(Duration::from_secs(timestamp))
-            .ok_or_else(|| anyhow!("Timestamp out of range: {timestamp}"))?;
-        let datetime = chrono::DateTime::<Local>::from(d);
+        let secs =
+            i64::try_from(timestamp).map_err(|_| anyhow!("Timestamp out of range: {timestamp}"))?;
+        let datetime = Timestamp::from_second(secs)
+            .map_err(|_| anyhow!("Timestamp out of range: {timestamp}"))?
+            .to_zoned_datetime(TimeZone::system());
         let datetime_iso = icu_time::DateTime {
             date: icu_calendar::Date::try_new_gregorian(
-                datetime.year(),
+                i32::from(datetime.year()),
                 u8::try_from(datetime.month())?,
                 u8::try_from(datetime.day())?,
             )?,
@@ -176,7 +174,7 @@ impl LocaleFormatters {
                 u8::try_from(datetime.hour())?,
                 u8::try_from(datetime.minute())?,
                 u8::try_from(datetime.second())?,
-                datetime.nanosecond(),
+                u32::try_from(datetime.subsec_nanosecond())?,
             )?,
         };
         let formatted = formatter.format(&datetime_iso).to_string();
@@ -752,7 +750,7 @@ pub fn cutoff_timestamp_from_hours(now_utc: u64, hours: u64, opt_name: &str) -> 
 }
 
 pub fn current_cutoff_timestamp(hours: u64, opt_name: &str) -> Result<u64, Error> {
-    let now_utc = u64::try_from(Utc::now().timestamp())
+    let now_utc = u64::try_from(Timestamp::now().as_second())
         .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
     cutoff_timestamp_from_hours(now_utc, hours, opt_name)
 }
