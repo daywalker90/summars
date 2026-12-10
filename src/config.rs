@@ -1,7 +1,6 @@
 use std::str::FromStr;
 
 use anyhow::{Error, anyhow};
-use chrono::Utc;
 use cln_plugin::{
     ConfiguredPlugin,
     Plugin,
@@ -9,6 +8,7 @@ use cln_plugin::{
 };
 use cln_rpc::RpcError;
 use icu_locale::Locale;
+use jiff::Timestamp;
 use serde_json::json;
 use strum::IntoEnumIterator;
 
@@ -213,7 +213,7 @@ fn validate_u64_input(
             "{} needs to be a positive number and smaller than {}, \
             not `{}`.",
             var_name,
-            Utc::now().timestamp().unsigned_abs() / 60 / 60,
+            Timestamp::now().as_second().unsigned_abs() / 60 / 60,
             n
         ));
     }
@@ -439,7 +439,7 @@ fn check_options_dependencies(config: &Config) -> Result<(), Error> {
 
 fn is_valid_hour_timestamp(val: u64) -> bool {
     val.checked_mul(60 * 60)
-        .is_some_and(|secs| Utc::now().timestamp().unsigned_abs() > secs)
+        .is_some_and(|secs| Timestamp::now().as_second().unsigned_abs() > secs)
 }
 
 #[cfg(test)]

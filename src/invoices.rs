@@ -5,7 +5,6 @@ use std::fmt::Write;
 use std::str::FromStr;
 
 use anyhow::{Error, anyhow};
-use chrono::Utc;
 use cln_plugin::Plugin;
 use cln_rpc::{
     ClnRpc,
@@ -21,6 +20,7 @@ use cln_rpc::{
     },
     primitives::Amount,
 };
+use jiff::Timestamp;
 #[cfg(feature = "hold")]
 use lightning_invoice::Bolt11Invoice;
 use tabled::{
@@ -91,7 +91,7 @@ pub async fn gather_invoices_data(
     now: Instant,
     full_node_data: &mut FullNodeData,
 ) -> Result<(), Error> {
-    let now_utc = u64::try_from(Utc::now().timestamp())
+    let now_utc = u64::try_from(Timestamp::now().as_second())
         .map_err(|_| anyhow!("System clock is before Unix epoch"))?;
     let cutoff_timestamp =
         cutoff_timestamp_from_hours(now_utc, config.invoices, Opt::Invoices.as_key())?;
