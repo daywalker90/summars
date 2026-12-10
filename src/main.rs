@@ -18,10 +18,8 @@ use cln_plugin::{
     },
 };
 #[cfg(feature = "hold")]
-use cln_rpc::ClnRpc;
+use cln_rpc::{ClnRpc, model::requests::ListconfigsRequest};
 use config::setconfig_callback;
-#[cfg(feature = "hold")]
-use serde_json::json;
 use structs::PluginState;
 use summary::summary;
 use tasks::summars_refreshalias;
@@ -410,7 +408,12 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
     let rpc_path = make_rpc_path(plugin);
     let mut rpc = ClnRpc::new(&rpc_path).await?;
     let hold_grpc_host_response: serde_json::Value = rpc
-        .call_raw("listconfigs", &json!({"config": "hold-grpc-host"}))
+        .call_raw(
+            "listconfigs",
+            &ListconfigsRequest {
+                config: Some("hold-grpc-host".to_owned()),
+            },
+        )
         .await?;
 
     let Some(hold_grpc_host_configs) = hold_grpc_host_response.get("configs") else {
@@ -427,7 +430,12 @@ async fn check_hold_support(plugin: &Plugin<PluginState>) -> Result<(), anyhow::
     };
 
     let hold_grpc_port_response: serde_json::Value = rpc
-        .call_raw("listconfigs", &json!({"config": "hold-grpc-port"}))
+        .call_raw(
+            "listconfigs",
+            &ListconfigsRequest {
+                config: Some("hold-grpc-port".to_owned()),
+            },
+        )
         .await?;
     let Some(hold_grpc_port_configs) = hold_grpc_port_response.get("configs") else {
         return Err(anyhow!("Unsupported listconfigs response!"));
