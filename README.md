@@ -11,6 +11,18 @@
       </a>
     </td>
   </tr>
+  <tr>
+    <td>
+      <a href="https://github.com/daywalker90/summars/actions/workflows/latest_v26.12.yml">
+        <img src="https://github.com/daywalker90/summars/actions/workflows/latest_v26.12.yml/badge.svg?branch=master">
+      </a>
+    </td>
+    <td>
+      <a href="https://github.com/daywalker90/summars/actions/workflows/master_v26.12.yml">
+        <img src="https://github.com/daywalker90/summars/actions/workflows/master_v26.12.yml/badge.svg?branch=master">
+      </a>
+    </td>
+  </tr>
 </table>
 
 # summars
@@ -27,7 +39,7 @@
 * [Thanks](#thanks)
 
 # Installation
-Supported Core Lightning version: `v26.06` (see the CI badges above).
+Supported Core Lightning versions: `v26.06` and `v26.12` (see the CI badges above).
 
 For general instructions on how to install plugins, see the plugins repository [README.md](https://github.com/lightningd/plugins/blob/master/README.md#Installation).
 
